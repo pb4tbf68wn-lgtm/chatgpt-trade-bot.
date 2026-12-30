@@ -1,7 +1,9 @@
 
+
 python-telegram-bot>=20,<23
 pandas
 requests
 Pillow
+
 
 
