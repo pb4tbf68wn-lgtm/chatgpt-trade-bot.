@@ -3,12 +3,11 @@
 import os
 import io
 import asyncio
+import logging
 import requests
 import pandas as pd
 
-from datetime import datetime
 from PIL import Image, ImageDraw, ImageFont
-
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
@@ -17,16 +16,16 @@ from telegram.ext import (
     ContextTypes
 )
 
-# =====================================================
+# ==================================================
 # CONFIGURATION
-# =====================================================
+# ==================================================
 
 TOKEN = os.getenv("TOKEN")
 
 if not TOKEN:
-    raise RuntimeError("La variable TOKEN est manquante.")
+    raise RuntimeError("La variable TOKEN est absente.")
 
-BINANCE = "https://api.binance.com/api/v3"
+BINANCE_URL = "https://api.binance.com/api/v3"
 
 CRYPTOS = {
     "BTC": "BTCUSDT",
@@ -48,100 +47,141 @@ DURATIONS = {
     "7 jours": "1w"
 }
 
-COMPARE_INTERVALS = [
-    ("5m", "5 MIN"),
-    ("15m", "15 MIN"),
-    ("1h", "1 HEURE"),
-    ("4h", "4 HEURES"),
-    ("1d", "1 JOUR")
-]
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
 
-BG = (5, 9, 19)
-CARD = (14, 23, 40)
-WHITE = (239, 245, 255)
-MUTED = (137, 153, 177)
-GREEN = (0, 255, 135)
-RED = (255, 55, 75)
-BLUE = (55, 145, 255)
-PURPLE = (165, 105, 255)
-
-
-# =====================================================
+# ==================================================
 # OUTILS GRAPHIQUES
-# =====================================================
+# ==================================================
 
 def get_font(size, bold=False):
     paths = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
         if bold else
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"
-        if bold else
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"
+        "arialbd.ttf" if bold else "arial.ttf"
     ]
 
     for path in paths:
-        if os.path.exists(path):
+        try:
             return ImageFont.truetype(path, size)
+        except Exception:
+            pass
 
     return ImageFont.load_default()
 
 
-def rounded(draw, coords, radius=20, fill=CARD, outline=None, width=1):
+def draw_centered(draw, text, y, font, fill, width=1100):
+    box = draw.textbbox((0, 0), str(text), font=font)
+    x = (width - (box[2] - box[0])) // 2
+    draw.text((x, y), str(text), font=font, fill=fill)
+
+
+def draw_big_arrow(draw, direction):
+    green = (0, 255, 145)
+    red = (255, 55, 75)
+
+    color = green if direction == "UP" else red
+
+    # Cadre de la flèche
     draw.rounded_rectangle(
-        coords,
-        radius=radius,
-        fill=fill,
-        outline=outline,
-        width=width
+        (235, 475, 865, 1030),
+        radius=45,
+        fill=(13, 23, 36),
+        outline=color,
+        width=5
     )
 
+    # Forme géométrique de la flèche
+    if direction == "UP":
+        points = [
+            (550, 535),
+            (790, 775),
+            (660, 775),
+            (660, 960),
+            (440, 960),
+            (440, 775),
+            (310, 775)
+        ]
+    else:
+        points = [
+            (440, 545),
+            (660, 545),
+            (660, 730),
+            (790, 730),
+            (550, 970),
+            (310, 730),
+            (440, 730)
+        ]
 
-def text(draw, position, value, size=22, color=WHITE, bold=False):
-    draw.text(
-        position,
-        str(value),
-        font=get_font(size, bold),
-        fill=color
-    )
+    # Ombre et contour
+    shadow = [(x + 9, y + 9) for x, y in points]
+    draw.polygon(shadow, fill=(20, 20, 25))
+
+    draw.polygon(points, fill=color)
+
+    # Reflet intérieur
+    if direction == "UP":
+        inner = [
+            (550, 570),
+            (740, 760),
+            (620, 760),
+            (620, 920),
+            (480, 920),
+            (480, 760),
+            (360, 760)
+        ]
+    else:
+        inner = [
+            (480, 575),
+            (620, 575),
+            (620, 710),
+            (740, 710),
+            (550, 900),
+            (360, 710),
+            (480, 710)
+        ]
+
+    draw.polygon(inner, fill=(255, 255, 255, 35))
 
 
-def format_price(value):
-    value = float(value)
+# ==================================================
+# DONNÉES BINANCE
+# ==================================================
 
-    if value >= 1000:
-        return f"{value:,.2f} $".replace(",", " ")
-
-    if value >= 1:
-        return f"{value:.4f} $"
-
-    return f"{value:.6f} $"
-
-
-def shorten(value):
-    value = float(value)
-
-    if value >= 1_000_000_000:
-        return f"{value / 1_000_000_000:.2f} Md $"
-
-    if value >= 1_000_000:
-        return f"{value / 1_000_000:.2f} M $"
-
-    if value >= 1000:
-        return f"{value / 1000:.2f} K $"
-
-    return f"{value:.2f} $"
-
-
-# =====================================================
-# BINANCE
-# =====================================================
-
-def binance_get(endpoint, params=None):
+def get_market_data(symbol, interval):
     response = requests.get(
-        BINANCE + endpoint,
-        params=params,
+        f"{BINANCE_URL}/klines",
+        params={
+            "symbol": symbol,
+            "interval": interval,
+            "limit": 150
+        },
+        timeout=15
+    )
+
+    response.raise_for_status()
+    data = response.json()
+
+    df = pd.DataFrame(data, columns=[
+        "time", "open", "high", "low", "close",
+        "volume", "close_time", "quote_volume",
+        "trades", "taker_buy_base",
+        "taker_buy_quote", "ignore"
+    ])
+
+    for column in ["open", "high", "low", "close", "volume"]:
+        df[column] = pd.to_numeric(df[column])
+
+    return df
+
+
+def get_ticker(symbol):
+    response = requests.get(
+        f"{BINANCE_URL}/ticker/24hr",
+        params={"symbol": symbol},
         timeout=15
     )
 
@@ -149,347 +189,252 @@ def binance_get(endpoint, params=None):
     return response.json()
 
 
-def get_market_data(symbol, interval):
-    raw = binance_get(
-        "/klines",
-        {
-            "symbol": symbol,
-            "interval": interval,
-            "limit": 150
-        }
-    )
-
-    columns = [
-        "open_time", "open", "high", "low", "close",
-        "volume", "close_time", "quote_volume",
-        "trades", "taker_buy_base", "taker_buy_quote", "ignore"
-    ]
-
-    df = pd.DataFrame(raw, columns=columns)
-
-    for column in ["open", "high", "low", "close", "volume"]:
-        df[column] = pd.to_numeric(df[column], errors="coerce")
-
-    df = df.dropna()
-
-    if len(df) < 30:
-        raise ValueError("Pas assez de données disponibles.")
-
-    return df
-
-
-def get_ticker(symbol):
-    return binance_get(
-        "/ticker/24hr",
-        {"symbol": symbol}
-    )
-
-
-# =====================================================
-# INDICATEURS
-# =====================================================
+# ==================================================
+# INDICATEURS TECHNIQUES
+# ==================================================
 
 def calculate_indicators(df):
     close = df["close"]
 
-    ema9 = close.ewm(span=9, adjust=False).mean()
-    ema21 = close.ewm(span=21, adjust=False).mean()
+    df["EMA9"] = close.ewm(span=9, adjust=False).mean()
+    df["EMA21"] = close.ewm(span=21, adjust=False).mean()
 
     delta = close.diff()
 
     gains = delta.clip(lower=0)
     losses = -delta.clip(upper=0)
 
-    avg_gain = gains.ewm(
+    average_gain = gains.ewm(
         alpha=1 / 14,
-        min_periods=14,
         adjust=False
     ).mean()
 
-    avg_loss = losses.ewm(
+    average_loss = losses.ewm(
         alpha=1 / 14,
-        min_periods=14,
         adjust=False
     ).mean()
 
-    rs = avg_gain / avg_loss.replace(0, float("nan"))
-    rsi = 100 - (100 / (1 + rs))
+    rs = average_gain / average_loss.replace(0, 1e-10)
 
-    rsi_value = rsi.iloc[-1]
+    df["RSI"] = 100 - (100 / (1 + rs))
 
-    if pd.isna(rsi_value):
-        rsi_value = 50
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
 
-    macd_line = (
-        close.ewm(span=12, adjust=False).mean()
-        - close.ewm(span=26, adjust=False).mean()
-    )
-
-    signal_line = macd_line.ewm(
+    df["MACD"] = ema12 - ema26
+    df["SIGNAL"] = df["MACD"].ewm(
         span=9,
         adjust=False
     ).mean()
 
-    return {
-        "ema9": float(ema9.iloc[-1]),
-        "ema21": float(ema21.iloc[-1]),
-        "rsi": float(rsi_value),
-        "macd": float(macd_line.iloc[-1]),
-        "signal": float(signal_line.iloc[-1])
-    }
+    return df
 
 
-def classify_trend(indicators):
+def classify_trend(df):
+    last = df.iloc[-1]
+
     score = 0
 
-    if indicators["ema9"] > indicators["ema21"]:
+    if last["EMA9"] > last["EMA21"]:
         score += 1
     else:
         score -= 1
 
-    if indicators["macd"] > indicators["signal"]:
+    if last["MACD"] > last["SIGNAL"]:
         score += 1
     else:
         score -= 1
 
-    if indicators["rsi"] >= 50:
+    if last["RSI"] >= 50:
         score += 1
     else:
         score -= 1
 
-    return score, score >= 0
+    return "UP" if score >= 0 else "DOWN", score
 
 
-# =====================================================
-# COMPARAISON DES DUREES
-# =====================================================
+# ==================================================
+# CRÉATION DU PANNEAU
+# ==================================================
 
-def get_comparison(symbol):
-    results = []
-
-    for interval, label in COMPARE_INTERVALS:
-        try:
-            df = get_market_data(symbol, interval)
-            indicators = calculate_indicators(df)
-
-            score, upward = classify_trend(indicators)
-
-            results.append({
-                "label": label,
-                "upward": upward,
-                "score": score
-            })
-
-        except Exception:
-            results.append({
-                "label": label,
-                "upward": None,
-                "score": None
-            })
-
-    return results
-
-
-# =====================================================
-# GRANDE FLECHE GEOMETRIQUE
-# =====================================================
-
-def draw_big_arrow(draw, upward, center_x=550, center_y=815):
-    color = GREEN if upward else RED
-
-    if upward:
-        points = [
-            (center_x, center_y - 145),
-            (center_x - 190, center_y + 40),
-            (center_x - 95, center_y + 40),
-            (center_x - 95, center_y + 175),
-            (center_x + 95, center_y + 175),
-            (center_x + 95, center_y + 40),
-            (center_x + 190, center_y + 40)
-        ]
-    else:
-        points = [
-            (center_x - 95, center_y - 175),
-            (center_x + 95, center_y - 175),
-            (center_x + 95, center_y - 40),
-            (center_x + 190, center_y - 40),
-            (center_x, center_y + 145),
-            (center_x - 190, center_y - 40),
-            (center_x - 95, center_y - 40)
-        ]
-
-    # Couches lumineuses
-    for expansion, shade in [
-        (28, (15, 55, 48) if upward else (65, 25, 38)),
-        (16, (15, 110, 75) if upward else (130, 35, 55)),
-        (7, color)
-    ]:
-        expanded = []
-
-        for x, y in points:
-            dx = x - center_x
-            dy = y - center_y
-
-            length = max((dx * dx + dy * dy) ** 0.5, 1)
-
-            expanded.append((
-                int(x + dx / length * expansion),
-                int(y + dy / length * expansion)
-            ))
-
-        draw.polygon(expanded, fill=shade)
-
-    draw.polygon(points, fill=color)
-
-
-# =====================================================
-# PANNEAU PRINCIPAL
-# =====================================================
-
-def create_panel(crypto, duration, df, ticker, indicators, comparison):
+def create_panel(crypto, duration, df, ticker):
     width, height = 1100, 1450
 
-    image = Image.new("RGB", (width, height), BG)
+    image = Image.new(
+        "RGB",
+        (width, height),
+        (7, 12, 23)
+    )
+
     draw = ImageDraw.Draw(image)
 
-    price = float(ticker["lastPrice"])
+    last = df.iloc[-1]
+
+    price = float(last["close"])
     change = float(ticker["priceChangePercent"])
+    volume = float(last["volume"])
+    rsi = float(last["RSI"])
+    ema9 = float(last["EMA9"])
+    ema21 = float(last["EMA21"])
+    macd = float(last["MACD"])
+    signal = float(last["SIGNAL"])
 
-    score, upward = classify_trend(indicators)
+    direction, score = classify_trend(df)
 
-    accent = GREEN if upward else RED
-    dark_accent = (8, 38, 31) if upward else (45, 12, 22)
+    green = (0, 255, 145)
+    red = (255, 65, 80)
+    white = (245, 248, 255)
+    grey = (145, 160, 180)
 
-    # HEADER
-    rounded(
+    color = green if direction == "UP" else red
+
+    # En-tête
+    draw_centered(
         draw,
-        (35, 35, 1065, 145),
-        25,
-        fill=(14, 21, 37),
-        outline=(35, 48, 69),
-        width=2
+        "CHATGPT TRADE BOT",
+        45,
+        get_font(48, True),
+        white
     )
 
-    text(draw, (70, 55), "CHATGPT TRADE BOT", 30, WHITE, True)
-    text(draw, (72, 105), "BINANCE • MARKET ANALYSIS", 17, MUTED)
-
-    # CRYPTO
-    text(draw, (65, 185), f"{crypto}/USDT", 42, WHITE, True)
-    text(draw, (68, 245), duration.upper(), 21, BLUE, True)
-
-    # PRICE
-    text(draw, (65, 315), "PRIX ACTUEL", 19, MUTED, True)
-    text(draw, (60, 350), format_price(price), 65, WHITE, True)
-
-    rounded(
+    draw_centered(
         draw,
-        (65, 445, 450, 510),
-        18,
-        fill=dark_accent
+        "MARKET ANALYSIS PANEL",
+        110,
+        get_font(22, True),
+        grey
     )
 
-    text(
-        draw,
-        (90, 462),
-        f"{change:+.2f}% / 24H",
-        25,
-        accent,
-        True
-    )
-
-    # CENTRAL ARROW
-    rounded(
-        draw,
-        (65, 550, 1035, 1080),
-        35,
-        fill=(10, 17, 29),
-        outline=accent,
+    draw.line(
+        (100, 165, 1000, 165),
+        fill=(45, 60, 80),
         width=3
     )
 
-    draw_big_arrow(draw, upward, 550, 815)
-
-    # INDICATEURS
-    rounded(
+    # Crypto et durée
+    draw_centered(
         draw,
-        (65, 1110, 1035, 1285),
-        25,
-        fill=(14, 23, 40),
-        outline=(38, 53, 76),
-        width=2
+        crypto,
+        205,
+        get_font(65, True),
+        white
     )
 
-    text(
+    draw_centered(
         draw,
-        (95, 1130),
-        "INDICATEURS TECHNIQUES",
-        19,
-        MUTED,
-        True
+        duration,
+        290,
+        get_font(30, True),
+        grey
     )
 
-    text(
+    # Prix
+    draw_centered(
         draw,
-        (95, 1175),
-        f"RSI  {indicators['rsi']:.1f}",
-        22,
-        WHITE,
-        True
+        f"{price:,.4f} USDT",
+        365,
+        get_font(53, True),
+        white
     )
 
-    text(
+    change_text = f"24H : {change:+.2f}%"
+
+    draw_centered(
         draw,
-        (360, 1175),
-        f"EMA 9  {format_price(indicators['ema9'])}",
-        19,
-        WHITE
+        change_text,
+        430,
+        get_font(27, True),
+        green if change >= 0 else red
     )
 
-    text(
-        draw,
-        (95, 1225),
-        f"EMA 21  {format_price(indicators['ema21'])}",
-        19,
-        WHITE
+    # Grande flèche
+    draw_big_arrow(draw, direction)
+
+    # Libellé de lecture
+    label = (
+        "MOMENTUM HAUSSIER"
+        if direction == "UP"
+        else "MOMENTUM BAISSIER"
     )
 
-    text(
+    draw_centered(
         draw,
-        (600, 1225),
-        f"MACD  {indicators['macd']:.5f}",
-        19,
-        WHITE
+        label,
+        1060,
+        get_font(31, True),
+        color
     )
 
-    # FOOTER
-    now = datetime.now().strftime("%d/%m/%Y • %H:%M:%S")
-
-    text(
-        draw,
-        (65, 1320),
-        f"MISE A JOUR : {now}",
-        16,
-        MUTED
+    # Indicateurs
+    draw.rounded_rectangle(
+        (85, 1120, 1015, 1350),
+        radius=28,
+        fill=(14, 23, 38),
+        outline=(45, 60, 80),
+        width=3
     )
 
-    text(
+    draw.text(
+        (125, 1150),
+        f"RSI 14 : {rsi:.2f}",
+        font=get_font(25, True),
+        fill=white
+    )
+
+    draw.text(
+        (580, 1150),
+        f"EMA 9 : {ema9:.4f}",
+        font=get_font(23),
+        fill=white
+    )
+
+    draw.text(
+        (125, 1210),
+        f"MACD : {macd:.5f}",
+        font=get_font(23),
+        fill=white
+    )
+
+    draw.text(
+        (580, 1210),
+        f"EMA 21 : {ema21:.4f}",
+        font=get_font(23),
+        fill=white
+    )
+
+    draw.text(
+        (125, 1270),
+        f"Signal MACD : {signal:.5f}",
+        font=get_font(23),
+        fill=grey
+    )
+
+    draw.text(
+        (580, 1270),
+        f"Volume : {volume:,.2f}",
+        font=get_font(23),
+        fill=grey
+    )
+
+    draw_centered(
         draw,
-        (65, 1360),
-        "Source : données publiques Binance",
-        16,
-        MUTED
+        "Lecture technique descriptive - pas une prediction",
+        1380,
+        get_font(17),
+        grey
     )
 
     output = io.BytesIO()
+
     image.save(output, format="PNG")
     output.seek(0)
 
-    return output
+    return output, direction, score, price, change
 
 
-# =====================================================
-# GENERATION DU PANNEAU
-# =====================================================
+# ==================================================
+# GÉNÉRATION COMPLÈTE
+# ==================================================
 
 def generate_panel(crypto, duration):
     symbol = CRYPTOS[crypto]
@@ -498,42 +443,40 @@ def generate_panel(crypto, duration):
     df = get_market_data(symbol, interval)
     ticker = get_ticker(symbol)
 
-    indicators = calculate_indicators(df)
-    comparison = get_comparison(symbol)
+    df = calculate_indicators(df)
 
     return create_panel(
         crypto,
         duration,
         df,
-        ticker,
-        indicators,
-        comparison
+        ticker
     )
 
 
-# =====================================================
+# ==================================================
 # MENUS TELEGRAM
-# =====================================================
+# ==================================================
 
-def main_keyboard(crypto, duration):
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                f"₿ {crypto}",
-                callback_data="choose_crypto"
-            ),
-            InlineKeyboardButton(
-                f"⏱ {duration}",
-                callback_data="choose_duration"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🔄 ACTUALISER",
-                callback_data="refresh"
-            )
-        ]
-    ]
+def get_keyboard(crypto, duration):
+    keyboard = []
+
+    keyboard.append([
+        InlineKeyboardButton(
+            f"₿ {crypto}",
+            callback_data="crypto_menu"
+        ),
+        InlineKeyboardButton(
+            f"⏱ {duration}",
+            callback_data="duration_menu"
+        )
+    ])
+
+    keyboard.append([
+        InlineKeyboardButton(
+            "🔄 Actualiser le panneau",
+            callback_data="refresh"
+        )
+    ])
 
     return InlineKeyboardMarkup(keyboard)
 
@@ -541,127 +484,112 @@ def main_keyboard(crypto, duration):
 def crypto_keyboard():
     keyboard = []
 
-    for name in CRYPTOS:
-        keyboard.append([
-            InlineKeyboardButton(
-                name,
-                callback_data=f"crypto:{name}"
-            )
-        ])
+    row = []
 
-    keyboard.append([
-        InlineKeyboardButton(
-            "⬅ Retour",
-            callback_data="back"
+    for crypto in CRYPTOS:
+        row.append(
+            InlineKeyboardButton(
+                crypto,
+                callback_data=f"crypto_{crypto}"
+            )
         )
-    ])
+
+    keyboard.append(row)
 
     return InlineKeyboardMarkup(keyboard)
 
 
 def duration_keyboard():
     keyboard = []
-    names = list(DURATIONS.keys())
 
-    for i in range(0, len(names), 2):
+    items = list(DURATIONS.keys())
+
+    for i in range(0, len(items), 2):
         row = []
 
-        for name in names[i:i + 2]:
+        for duration in items[i:i + 2]:
             row.append(
                 InlineKeyboardButton(
-                    name,
-                    callback_data=f"duration:{name}"
+                    duration,
+                    callback_data=f"duration_{duration}"
                 )
             )
 
         keyboard.append(row)
 
-    keyboard.append([
-        InlineKeyboardButton(
-            "⬅ Retour",
-            callback_data="back"
-        )
-    ])
-
     return InlineKeyboardMarkup(keyboard)
 
 
-# =====================================================
-# ENVOI DU PANNEAU
-# =====================================================
+# ==================================================
+# ENVOI DIRECT DU PANNEAU
+# ==================================================
 
-async def send_panel(
-    chat_id,
-    context,
-    crypto,
-    duration,
-    message_id=None
-):
+async def send_panel(chat_id, context, crypto, duration):
     try:
-        panel = await asyncio.to_thread(
-            generate_panel,
-            crypto,
-            duration
+        panel, direction, score, price, change = (
+            await asyncio.to_thread(
+                generate_panel,
+                crypto,
+                duration
+            )
         )
 
         caption = (
-            f"📊 {crypto}/USDT — {duration}\n"
-            "Données publiques Binance."
+            f"📊 {crypto} / {duration}\n"
+            f"💰 Prix : {price:,.4f} USDT\n"
+            f"📈 Variation 24h : {change:+.2f}%\n"
+            f"🔎 Score indicatif : {score:+d}/3\n\n"
+            "Lecture technique descriptive, "
+            "sans recommandation d'achat ou de vente."
         )
-
-        keyboard = main_keyboard(crypto, duration)
-
-        if message_id:
-            try:
-                await context.bot.delete_message(
-                    chat_id=chat_id,
-                    message_id=message_id
-                )
-            except Exception:
-                pass
 
         await context.bot.send_photo(
             chat_id=chat_id,
             photo=panel,
             caption=caption,
-            reply_markup=keyboard
+            reply_markup=get_keyboard(
+                crypto,
+                duration
+            )
         )
 
     except Exception as error:
+        logging.exception("Erreur de génération du panneau")
+
         await context.bot.send_message(
             chat_id=chat_id,
             text=(
-                "❌ Impossible de récupérer les données.\n"
-                f"Détail : {str(error)[:250]}"
+                "❌ Impossible de générer le panneau.\n"
+                f"Erreur : {error}"
             )
         )
 
 
-# =====================================================
+# ==================================================
 # COMMANDES
-# =====================================================
+# ==================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["crypto"] = "BTC"
-    context.user_data["duration"] = "1 heure"
+    context.user_data["duration"] = "5 minutes"
 
     await update.message.reply_text(
-        "🚀 CHATGPT TRADE BOT\n\n"
-        "Choisis une crypto et une durée "
-        "pour afficher son panneau."
+        "🚀 Bienvenue sur CHATGPT TRADE BOT\n\n"
+        "Choisis une crypto et une durée pour afficher "
+        "son panneau d'analyse technique."
     )
 
     await send_panel(
         update.effective_chat.id,
         context,
         "BTC",
-        "1 heure"
+        "5 minutes"
     )
 
 
 async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     crypto = context.user_data.get("crypto", "BTC")
-    duration = context.user_data.get("duration", "1 heure")
+    duration = context.user_data.get("duration", "5 minutes")
 
     await send_panel(
         update.effective_chat.id,
@@ -671,11 +599,11 @@ async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-# =====================================================
-# CALLBACKS
-# =====================================================
+# ==================================================
+# GESTION DES BOUTONS
+# ==================================================
 
-async def callback_handler(
+async def button_handler(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
@@ -685,29 +613,31 @@ async def callback_handler(
     data = query.data
 
     crypto = context.user_data.get("crypto", "BTC")
-    duration = context.user_data.get("duration", "1 heure")
+    duration = context.user_data.get("duration", "5 minutes")
 
-    if data == "choose_crypto":
-        await query.edit_message_reply_markup(
+    if data == "crypto_menu":
+        await query.message.reply_text(
+            "Choisis une crypto :",
             reply_markup=crypto_keyboard()
         )
         return
 
-    if data == "choose_duration":
-        await query.edit_message_reply_markup(
+    if data == "duration_menu":
+        await query.message.reply_text(
+            "Choisis une durée :",
             reply_markup=duration_keyboard()
         )
         return
 
-    if data.startswith("crypto:"):
-        crypto = data.split(":", 1)[1]
+    if data.startswith("crypto_"):
+        crypto = data.replace("crypto_", "")
         context.user_data["crypto"] = crypto
 
-    elif data.startswith("duration:"):
-        duration = data.split(":", 1)[1]
+    elif data.startswith("duration_"):
+        duration = data.replace("duration_", "")
         context.user_data["duration"] = duration
 
-    elif data in ("back", "refresh"):
+    elif data == "refresh":
         pass
 
     else:
@@ -717,23 +647,25 @@ async def callback_handler(
         query.message.chat_id,
         context,
         crypto,
-        duration,
-        message_id=query.message.message_id
+        duration
     )
 
 
-# =====================================================
-# DEMARRAGE
-# =====================================================
+# ==================================================
+# LANCEMENT
+# ==================================================
 
 def main():
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", menu))
-    app.add_handler(CallbackQueryHandler(callback_handler))
 
-    print("CHATGPT TRADE BOT demarre.")
+    app.add_handler(
+        CallbackQueryHandler(button_handler)
+    )
+
+    print("CHATGPT TRADE BOT démarre...")
 
     app.run_polling()
 
