@@ -45,14 +45,11 @@ DURATIONS = {
     "7 jours": "1w"
 }
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
-)
+logging.basicConfig(level=logging.INFO)
 
 
 # ==================================================
-# RÉCUPÉRATION DES DONNÉES BINANCE
+# BINANCE
 # ==================================================
 
 def get_market_data(symbol, interval):
@@ -69,33 +66,17 @@ def get_market_data(symbol, interval):
 
     response.raise_for_status()
 
-    data = response.json()
-
     df = pd.DataFrame(
-        data,
+        response.json(),
         columns=[
-            "time",
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "close_time",
-            "quote_volume",
-            "trades",
-            "taker_buy_base",
-            "taker_buy_quote",
-            "ignore"
+            "time", "open", "high", "low", "close",
+            "volume", "close_time", "quote_volume",
+            "trades", "taker_buy_base",
+            "taker_buy_quote", "ignore"
         ]
     )
 
-    for column in [
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume"
-    ]:
+    for column in ["open", "high", "low", "close", "volume"]:
         df[column] = pd.to_numeric(df[column])
 
     return df
@@ -115,14 +96,13 @@ def get_ticker(symbol):
 
 
 # ==================================================
-# INDICATEURS TECHNIQUES
+# INDICATEURS
 # ==================================================
 
 def calculate_indicators(df):
 
     close = df["close"]
 
-    # EMA
     df["EMA9"] = close.ewm(
         span=9,
         adjust=False
@@ -133,7 +113,6 @@ def calculate_indicators(df):
         adjust=False
     ).mean()
 
-    # RSI
     delta = close.diff()
 
     gains = delta.clip(lower=0)
@@ -153,7 +132,6 @@ def calculate_indicators(df):
 
     df["RSI"] = 100 - (100 / (1 + rs))
 
-    # MACD
     ema12 = close.ewm(
         span=12,
         adjust=False
@@ -175,7 +153,7 @@ def calculate_indicators(df):
 
 
 # ==================================================
-# LECTURE TECHNIQUE
+# CLASSIFICATION TECHNIQUE
 # ==================================================
 
 def classify_trend(df):
@@ -184,20 +162,9 @@ def classify_trend(df):
 
     score = 0
 
-    if last["EMA9"] > last["EMA21"]:
-        score += 1
-    else:
-        score -= 1
-
-    if last["MACD"] > last["SIGNAL"]:
-        score += 1
-    else:
-        score -= 1
-
-    if last["RSI"] >= 50:
-        score += 1
-    else:
-        score -= 1
+    score += 1 if last["EMA9"] > last["EMA21"] else -1
+    score += 1 if last["MACD"] > last["SIGNAL"] else -1
+    score += 1 if last["RSI"] >= 50 else -1
 
     direction = "UP" if score >= 0 else "DOWN"
 
@@ -205,7 +172,7 @@ def classify_trend(df):
 
 
 # ==================================================
-# ANALYSE COMPLÈTE
+# ANALYSE
 # ==================================================
 
 def generate_analysis(crypto, duration):
@@ -214,7 +181,6 @@ def generate_analysis(crypto, duration):
     interval = DURATIONS[duration]
 
     df = get_market_data(symbol, interval)
-
     ticker = get_ticker(symbol)
 
     df = calculate_indicators(df)
@@ -240,32 +206,27 @@ def generate_analysis(crypto, duration):
 
 
 # ==================================================
-# GRANDES FLÈCHES DANS LE TEXTE
+# UNE SEULE GRANDE FLÈCHE
 # ==================================================
 
 def create_arrow(direction):
 
     if direction == "UP":
-
         return (
             "🟢\n\n"
-            "⬆️\n"
-            "⬆️\n"
             "⬆️\n\n"
             "HAUSSIER"
         )
 
     return (
         "🔴\n\n"
-        "⬇️\n"
-        "⬇️\n"
         "⬇️\n\n"
         "BAISSIER"
     )
 
 
 # ==================================================
-# CRÉATION DU PANNEAU TEXTE
+# PANNEAU TELEGRAM
 # ==================================================
 
 def create_panel(data):
@@ -274,27 +235,27 @@ def create_panel(data):
 
     message = (
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "      CHATGPT TRADE BOT\n"
+        "       CHATGPT TRADE BOT\n"
         "━━━━━━━━━━━━━━━━━━━━\n\n"
 
         f"💎 {data['crypto']} / USDT\n"
         f"⏱ DURÉE : {data['duration']}\n\n"
 
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "        PRIX ACTUEL\n"
+        "         PRIX ACTUEL\n"
         "━━━━━━━━━━━━━━━━━━━━\n\n"
 
         f"💰 {data['price']:,.4f} USDT\n"
         f"📊 Variation 24h : {data['change']:+.2f}%\n\n"
 
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "       LECTURE TECHNIQUE\n"
+        "       ANALYSE TECHNIQUE\n"
         "━━━━━━━━━━━━━━━━━━━━\n\n"
 
         f"{arrow}\n\n"
 
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "     INDICATEURS\n"
+        "        INDICATEURS\n"
         "━━━━━━━━━━━━━━━━━━━━\n\n"
 
         f"📍 RSI 14 : {data['rsi']:.2f}\n"
@@ -309,91 +270,72 @@ def create_panel(data):
         "━━━━━━━━━━━━━━━━━━━━\n\n"
 
         "Lecture descriptive des indicateurs.\n"
-        "Ce panneau ne prédit pas les prix "
-        "et ne constitue pas un conseil financier."
+        "Ce panneau ne prédit pas les prix."
     )
 
     return message
 
 
 # ==================================================
-# MENUS TELEGRAM
+# CLAVIER
 # ==================================================
 
 def get_keyboard(crypto, duration):
 
-    keyboard = [
-
+    return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
                 f"💎 {crypto}",
                 callback_data="crypto_menu"
             ),
-
             InlineKeyboardButton(
                 f"⏱ {duration}",
                 callback_data="duration_menu"
             )
         ],
-
         [
             InlineKeyboardButton(
                 "🔄 ACTUALISER",
                 callback_data="refresh"
             )
         ]
-
-    ]
-
-    return InlineKeyboardMarkup(keyboard)
+    ])
 
 
 def crypto_keyboard():
 
-    keyboard = []
-
-    row = []
-
-    for crypto in CRYPTOS:
-
-        row.append(
+    return InlineKeyboardMarkup([
+        [
             InlineKeyboardButton(
                 crypto,
                 callback_data=f"crypto_{crypto}"
             )
-        )
-
-    keyboard.append(row)
-
-    return InlineKeyboardMarkup(keyboard)
+            for crypto in CRYPTOS
+        ]
+    ])
 
 
 def duration_keyboard():
 
-    keyboard = []
-
     items = list(DURATIONS.keys())
+
+    keyboard = []
 
     for i in range(0, len(items), 2):
 
-        row = []
-
-        for duration in items[i:i + 2]:
-
-            row.append(
-                InlineKeyboardButton(
-                    duration,
-                    callback_data=f"duration_{duration}"
-                )
+        keyboard.append([
+            InlineKeyboardButton(
+                duration,
+                callback_data=f"duration_{duration}"
             )
-
-        keyboard.append(row)
+            for duration in items[i:i + 2]
+        ])
 
     return InlineKeyboardMarkup(keyboard)
 
 
 # ==================================================
-# ENVOI ET ACTUALISATION DU PANNEAU
+# ENVOI / MODIFICATION DU PANNEAU
 # ==================================================
 
 async def send_panel(
@@ -438,7 +380,7 @@ async def send_panel(
                     return
 
                 logging.warning(
-                    "Impossible de modifier le message : %s",
+                    "Modification impossible : %s",
                     error
                 )
 
@@ -454,25 +396,17 @@ async def send_panel(
 
         logging.exception("Erreur analyse")
 
-        error_message = (
-            "❌ Impossible de récupérer les données.\n\n"
-            f"Détail : {error}"
-        )
-
         await context.bot.send_message(
             chat_id=chat_id,
-            text=error_message
+            text=f"❌ Erreur de récupération des données : {error}"
         )
 
 
 # ==================================================
-# COMMANDE START
+# START
 # ==================================================
 
-async def start(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     context.user_data["crypto"] = "BTC"
     context.user_data["duration"] = "5 minutes"
@@ -486,23 +420,13 @@ async def start(
 
 
 # ==================================================
-# COMMANDE MENU
+# MENU
 # ==================================================
 
-async def menu(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-    crypto = context.user_data.get(
-        "crypto",
-        "BTC"
-    )
-
-    duration = context.user_data.get(
-        "duration",
-        "5 minutes"
-    )
+    crypto = context.user_data.get("crypto", "BTC")
+    duration = context.user_data.get("duration", "5 minutes")
 
     await send_panel(
         update.effective_chat.id,
@@ -516,10 +440,7 @@ async def menu(
 # BOUTONS
 # ==================================================
 
-async def button_handler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     query = update.callback_query
 
@@ -527,15 +448,8 @@ async def button_handler(
 
     data = query.data
 
-    crypto = context.user_data.get(
-        "crypto",
-        "BTC"
-    )
-
-    duration = context.user_data.get(
-        "duration",
-        "5 minutes"
-    )
+    crypto = context.user_data.get("crypto", "BTC")
+    duration = context.user_data.get("duration", "5 minutes")
 
     if data == "crypto_menu":
 
@@ -555,27 +469,15 @@ async def button_handler(
 
     if data.startswith("crypto_"):
 
-        crypto = data.replace(
-            "crypto_",
-            ""
-        )
-
+        crypto = data.replace("crypto_", "")
         context.user_data["crypto"] = crypto
 
     elif data.startswith("duration_"):
 
-        duration = data.replace(
-            "duration_",
-            ""
-        )
-
+        duration = data.replace("duration_", "")
         context.user_data["duration"] = duration
 
-    elif data == "refresh":
-
-        pass
-
-    else:
+    elif data != "refresh":
 
         return
 
@@ -589,20 +491,15 @@ async def button_handler(
 
 
 # ==================================================
-# LANCEMENT
+# DÉMARRAGE DU BOT
 # ==================================================
 
 def main():
 
     app = Application.builder().token(TOKEN).build()
 
-    app.add_handler(
-        CommandHandler("start", start)
-    )
-
-    app.add_handler(
-        CommandHandler("menu", menu)
-    )
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("menu", menu))
 
     app.add_handler(
         CallbackQueryHandler(button_handler)
@@ -614,5 +511,4 @@ def main():
 
 
 if __name__ == "__main__":
-
     main()
