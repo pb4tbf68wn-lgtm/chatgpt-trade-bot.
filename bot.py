@@ -124,7 +124,7 @@ def get_candles(symbol, interval):
 
 
 # ==========================================
-# INDICATEURS
+# INDICATEURS HISTORIQUES
 # ==========================================
 
 def ema(values, period):
@@ -301,7 +301,7 @@ def panel_keyboard():
 
 
 # ==========================================
-# PANNEAU : FLÈCHE UNIQUEMENT
+# PANNEAU PRINCIPAL
 # ==========================================
 
 async def show_panel(message, context):
@@ -322,7 +322,7 @@ async def show_panel(message, context):
             duration,
         )
 
-        # Le message ne contient que la flèche.
+        # Une seule flèche, sans texte autour.
         await message.edit_text(
             arrow,
             reply_markup=panel_keyboard(),
@@ -332,7 +332,7 @@ async def show_panel(message, context):
         logging.exception("Erreur analyse")
 
         await message.edit_text(
-            "⚠️",
+            "⚪↔️",
             reply_markup=panel_keyboard(),
         )
 
@@ -439,7 +439,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        await query.edit_message_text("⏳")
+        # Flèche pendant le chargement, à la place du sablier.
+        await query.edit_message_text("⬆️")
 
         await show_panel(query.message, context)
         return
