@@ -7,7 +7,6 @@ import asyncio
 import requests
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -15,21 +14,18 @@ from telegram.ext import (
     ContextTypes,
 )
 
-# ==================================================
+# ==========================================
 # CONFIGURATION
-# ==================================================
+# ==========================================
 
 TOKEN = os.getenv("TOKEN")
 
 if not TOKEN:
-    raise RuntimeError("La variable TOKEN est absente.")
+    raise RuntimeError("Variable TOKEN manquante.")
 
 BINANCE_URL = "https://api.binance.com/api/v3"
 
-logging.basicConfig(
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
+logging.basicConfig(level=logging.INFO)
 
 CLASSIC_CRYPTOS = [
     "BTC", "ETH", "BNB", "SOL", "XRP",
@@ -53,13 +49,12 @@ DURATIONS = [
 
 MARKETS = []
 LAST_LOAD = 0
-MARKET_CACHE_SECONDS = 3600
 PAGE_SIZE = 8
 
 
-# ==================================================
-# BINANCE API
-# ==================================================
+# ==========================================
+# BINANCE
+# ==========================================
 
 def api_get(endpoint, params=None):
     response = requests.get(
@@ -89,13 +84,11 @@ def load_markets():
 
         base = item.get("baseAsset", "")
 
-        if base not in CLASSIC_CRYPTOS:
-            continue
-
-        available[base] = {
-            "symbol": item["symbol"],
-            "name": base,
-        }
+        if base in CLASSIC_CRYPTOS:
+            available[base] = {
+                "symbol": item["symbol"],
+                "name": base,
+            }
 
     MARKETS = [
         available[coin]
@@ -108,7 +101,7 @@ def load_markets():
 
 
 def get_markets():
-    if not MARKETS or time.time() - LAST_LOAD > MARKET_CACHE_SECONDS:
+    if not MARKETS or time.time() - LAST_LOAD > 3600:
         return load_markets()
 
     return MARKETS
@@ -127,17 +120,16 @@ def get_candles(symbol, interval):
     if len(data) < 60:
         raise ValueError("Données insuffisantes.")
 
-    # Exclure la bougie encore en formation.
     return [float(candle[4]) for candle in data[:-1]]
 
 
-# ==================================================
+# ==========================================
 # INDICATEURS
-# ==================================================
+# ==========================================
 
 def ema(values, period):
     if len(values) < period:
-        raise ValueError("Données insuffisantes pour EMA.")
+        raise ValueError("EMA indisponible.")
 
     multiplier = 2 / (period + 1)
     result = sum(values[:period]) / period
@@ -152,16 +144,13 @@ def ema(values, period):
 
 
 def calculate_rsi(values, period=14):
-    if len(values) <= period:
-        raise ValueError("Données insuffisantes pour RSI.")
-
     changes = [
         values[i] - values[i - 1]
         for i in range(1, len(values))
     ]
 
-    gains = [max(change, 0) for change in changes]
-    losses = [abs(min(change, 0)) for change in changes]
+    gains = [max(x, 0) for x in changes]
+    losses = [abs(min(x, 0)) for x in changes]
 
     average_gain = sum(gains[:period]) / period
     average_loss = sum(losses[:period]) / period
@@ -183,9 +172,6 @@ def calculate_rsi(values, period=14):
 
 
 def calculate_macd(values):
-    if len(values) < 35:
-        raise ValueError("Données insuffisantes pour MACD.")
-
     return ema(values, 12) - ema(values, 26)
 
 
@@ -220,17 +206,17 @@ def analyze_market(symbol, interval):
         score -= 1
 
     if score >= 2:
-        return "UP"
+        return "🟢⬆️"
 
     if score <= -2:
-        return "DOWN"
+        return "🔴⬇️"
 
-    return "NEUTRAL"
+    return "⚪↔️"
 
 
-# ==================================================
+# ==========================================
 # MENUS
-# ==================================================
+# ==========================================
 
 def crypto_keyboard(page=0):
     markets = get_markets()
@@ -253,7 +239,7 @@ def crypto_keyboard(page=0):
     if page > 0:
         navigation.append(
             InlineKeyboardButton(
-                "⬅️ Précédent",
+                "⬅️",
                 callback_data=f"page_{page - 1}",
             )
         )
@@ -261,7 +247,7 @@ def crypto_keyboard(page=0):
     if start + PAGE_SIZE < len(markets):
         navigation.append(
             InlineKeyboardButton(
-                "Suivant ➡️",
+                "➡️",
                 callback_data=f"page_{page + 1}",
             )
         )
@@ -285,7 +271,7 @@ def duration_keyboard():
 
     keyboard.append([
         InlineKeyboardButton(
-            "⬅️ Changer de crypto",
+            "⬅️ Changer crypto",
             callback_data="crypto_menu",
         )
     ])
@@ -297,15 +283,13 @@ def panel_keyboard():
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
-                "🪙 Changer crypto",
+                "🪙 Crypto",
                 callback_data="crypto_menu",
-            )
-        ],
-        [
+            ),
             InlineKeyboardButton(
-                "⏱️ Changer durée",
+                "⏱️ Durée",
                 callback_data="duration_menu",
-            )
+            ),
         ],
         [
             InlineKeyboardButton(
@@ -316,83 +300,46 @@ def panel_keyboard():
     ])
 
 
-def duration_label(code):
-    for duration_code, label in DURATIONS:
-        if duration_code == code:
-            return label
-
-    return code
-
-
-# ==================================================
-# PANNEAU PRINCIPAL
-# ==================================================
+# ==========================================
+# PANNEAU : FLÈCHE UNIQUEMENT
+# ==========================================
 
 async def show_panel(message, context):
     symbol = context.user_data.get("symbol")
-    crypto = context.user_data.get("crypto")
     duration = context.user_data.get("duration")
 
-    if not symbol or not crypto or not duration:
+    if not symbol or not duration:
         await message.edit_text(
-            "🪙 Choisis une crypto :",
+            "Choisis une crypto :",
             reply_markup=crypto_keyboard(),
         )
         return
 
     try:
-        trend = await asyncio.to_thread(
+        arrow = await asyncio.to_thread(
             analyze_market,
             symbol,
             duration,
         )
 
-        if trend == "UP":
-            arrow = "🟢 ⬆️"
-            description = "Tendance historique haussière"
-        elif trend == "DOWN":
-            arrow = "🔴 ⬇️"
-            description = "Tendance historique baissière"
-        else:
-            arrow = "⚪ ↔️"
-            description = "Tendance historique mixte"
-
-        # Une seule grande flèche dans le panneau.
-        caption = (
-            f"<b>{crypto} / USDT</b>\n"
-            f"<b>{duration_label(duration)}</b>\n\n"
-            f"<tg-emoji emoji-id=\"5368324170671202286\">⬆️</tg-emoji>\n"
-            f"<b>{arrow}</b>\n\n"
-            f"{description}"
-        )
-
+        # Le message ne contient que la flèche.
         await message.edit_text(
-            caption,
-            reply_markup=panel_keyboard(),
-            parse_mode=ParseMode.HTML,
-        )
-
-    except requests.RequestException:
-        logging.exception("Erreur Binance")
-
-        await message.edit_text(
-            "Données Binance indisponibles.\n"
-            "Réessaie dans quelques instants.",
+            arrow,
             reply_markup=panel_keyboard(),
         )
 
     except Exception:
-        logging.exception("Erreur d'analyse")
+        logging.exception("Erreur analyse")
 
         await message.edit_text(
-            "Données insuffisantes ou analyse indisponible.",
+            "⚠️",
             reply_markup=panel_keyboard(),
         )
 
 
-# ==================================================
+# ==========================================
 # START
-# ==================================================
+# ==========================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
@@ -401,23 +348,21 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await asyncio.to_thread(get_markets)
 
         await update.message.reply_text(
-            "🪙 <b>CHATGPT TRADE BOT</b>\n\n"
             "Choisis une crypto :",
             reply_markup=crypto_keyboard(),
-            parse_mode=ParseMode.HTML,
         )
 
     except Exception:
-        logging.exception("Chargement des cryptos impossible")
+        logging.exception("Erreur chargement marchés")
 
         await update.message.reply_text(
-            "Impossible de charger les cryptos depuis Binance."
+            "Binance est temporairement indisponible."
         )
 
 
-# ==================================================
+# ==========================================
 # BOUTONS
-# ==================================================
+# ==========================================
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -429,14 +374,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         page = int(data.split("_", 1)[1])
 
         await query.edit_message_text(
-            "🪙 Choisis une crypto :",
+            "Choisis une crypto :",
             reply_markup=crypto_keyboard(page),
         )
         return
 
     if data == "crypto_menu":
         await query.edit_message_text(
-            "🪙 Choisis une crypto :",
+            "Choisis une crypto :",
             reply_markup=crypto_keyboard(),
         )
         return
@@ -454,7 +399,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         except Exception:
             await query.edit_message_text(
-                "Crypto indisponible. Réessaie.",
+                "Crypto indisponible.",
                 reply_markup=crypto_keyboard(),
             )
             return
@@ -463,15 +408,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["symbol"] = market["symbol"]
 
         await query.edit_message_text(
-            f"🪙 {crypto} sélectionnée.\n\n"
-            "⏱️ Choisis maintenant la durée :",
+            "Choisis une durée :",
             reply_markup=duration_keyboard(),
         )
         return
 
     if data == "duration_menu":
         await query.edit_message_text(
-            "⏱️ Choisis une durée :",
+            "Choisis une durée :",
             reply_markup=duration_keyboard(),
         )
         return
@@ -479,9 +423,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("duration_"):
         duration = data.replace("duration_", "", 1)
 
-        allowed = [code for code, _ in DURATIONS]
-
-        if duration not in allowed:
+        if duration not in [code for code, _ in DURATIONS]:
             await query.edit_message_text(
                 "Durée invalide.",
                 reply_markup=duration_keyboard(),
@@ -492,33 +434,24 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not context.user_data.get("symbol"):
             await query.edit_message_text(
-                "🪙 Choisis d'abord une crypto :",
+                "Choisis une crypto :",
                 reply_markup=crypto_keyboard(),
             )
             return
 
-        await query.edit_message_text(
-            "Analyse des données historiques..."
-        )
+        await query.edit_message_text("⏳")
 
         await show_panel(query.message, context)
         return
 
     if data == "refresh":
-        if not context.user_data.get("symbol"):
-            await query.edit_message_text(
-                "🪙 Choisis une crypto :",
-                reply_markup=crypto_keyboard(),
-            )
-            return
-
         await show_panel(query.message, context)
         return
 
 
-# ==================================================
+# ==========================================
 # LANCEMENT
-# ==================================================
+# ==========================================
 
 def main():
     application = (
