@@ -44,7 +44,6 @@ DURATIONS = {
     "1w": "7 jours"
 }
 
-# Unité supérieure pour confirmation
 HIGHER_INTERVAL = {
     "1m": "5m",
     "5m": "15m",
@@ -84,7 +83,7 @@ def get_candles(symbol, interval):
     if len(candles) < 60:
         raise ValueError("Historique insuffisant.")
 
-    # On ignore la bougie encore en formation.
+    # Exclure la bougie en formation
     candles = candles[:-1]
 
     highs = [float(c[2]) for c in candles]
@@ -107,12 +106,10 @@ def ema(values, period):
 
     for value in values[1:]:
 
-        new_value = (
+        result.append(
             value * multiplier
             + result[-1] * (1 - multiplier)
         )
-
-        result.append(new_value)
 
     return result
 
@@ -123,35 +120,33 @@ def ema(values, period):
 
 def calculate_rsi(values, period=14):
 
-    gains = []
-    losses = []
+    changes = [
+        values[i] - values[i - 1]
+        for i in range(1, len(values))
+    ]
 
-    for i in range(1, len(values)):
+    gains = [max(x, 0) for x in changes]
+    losses = [max(-x, 0) for x in changes]
 
-        change = values[i] - values[i - 1]
-
-        gains.append(max(change, 0))
-        losses.append(max(-change, 0))
-
-    average_gain = sum(gains[:period]) / period
-    average_loss = sum(losses[:period]) / period
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
 
     for i in range(period, len(gains)):
 
-        average_gain = (
-            average_gain * (period - 1) + gains[i]
+        avg_gain = (
+            avg_gain * (period - 1) + gains[i]
         ) / period
 
-        average_loss = (
-            average_loss * (period - 1) + losses[i]
+        avg_loss = (
+            avg_loss * (period - 1) + losses[i]
         ) / period
 
-    if average_loss == 0:
+    if avg_loss == 0:
         return 100
 
-    rs = average_gain / average_loss
+    rs = avg_gain / avg_loss
 
-    return 100 - (100 / (1 + rs))
+    return 100 - 100 / (1 + rs)
 
 
 # ==========================================
@@ -174,7 +169,7 @@ def calculate_macd(values):
 
 
 # ==========================================
-# ADX 14
+# ADX
 # ==========================================
 
 def calculate_adx(highs, lows, closes, period=14):
@@ -185,28 +180,26 @@ def calculate_adx(highs, lows, closes, period=14):
 
     for i in range(1, len(closes)):
 
-        up_move = highs[i] - highs[i - 1]
-        down_move = lows[i - 1] - lows[i]
+        up = highs[i] - highs[i - 1]
+        down = lows[i - 1] - lows[i]
 
-        tr_value = max(
+        tr.append(max(
             highs[i] - lows[i],
             abs(highs[i] - closes[i - 1]),
             abs(lows[i] - closes[i - 1])
-        )
-
-        tr.append(tr_value)
+        ))
 
         plus_dm.append(
-            up_move if up_move > down_move and up_move > 0 else 0
+            up if up > down and up > 0 else 0
         )
 
         minus_dm.append(
-            down_move if down_move > up_move and down_move > 0 else 0
+            down if down > up and down > 0 else 0
         )
 
     dx_values = []
 
-    for i in range(period, len(tr)):
+    for i in range(period - 1, len(tr)):
 
         start = i - period + 1
 
@@ -232,7 +225,9 @@ def calculate_adx(highs, lows, closes, period=14):
     if not dx_values:
         return 0
 
-    return sum(dx_values[-period:]) / min(period, len(dx_values))
+    return sum(dx_values[-period:]) / min(
+        period, len(dx_values)
+    )
 
 
 # ==========================================
@@ -262,7 +257,6 @@ def analyze_timeframe(symbol, interval):
 
     score = 0
 
-    # Tendance EMA
     if ema9 > ema21:
         score += 1
     else:
@@ -273,34 +267,31 @@ def analyze_timeframe(symbol, interval):
     else:
         score -= 1
 
-    # Position du prix
     if closes[-1] > ema21:
         score += 1
     else:
         score -= 1
 
-    # RSI
     if rsi > 50:
         score += 1
     else:
         score -= 1
 
-    # MACD
     if macd > signal:
         score += 1
     else:
         score -= 1
 
-    # ADX : mesure la force, pas la direction.
-    # Il renforce légèrement le score déjà observé.
+    # ADX mesure la force de la tendance
     if adx >= 25:
         score *= 1.15
 
-    # Volume : confirmation uniquement
+    # Confirmation du volume
     average_volume = sum(volumes[-21:-1]) / 20
 
-    if average_volume > 0 and volumes[-1] > average_volume:
-        score *= 1.10
+    if average_volume > 0:
+        if volumes[-1] > average_volume:
+            score *= 1.10
 
     return score
 
@@ -334,14 +325,11 @@ def get_market_direction(symbol, interval):
             + higher_score * 0.40
         )
 
-    if combined_score >= 0:
-        return "UP"
-
-    return "DOWN"
+    return "UP" if combined_score > 0 else "DOWN"
 
 
 # ==========================================
-# FLÈCHE UNIQUE
+# FLÈCHE
 # ==========================================
 
 def create_arrow(direction):
@@ -353,7 +341,7 @@ def create_arrow(direction):
 
 
 # ==========================================
-# CLAVIERS
+# CLAVIER PRINCIPAL
 # ==========================================
 
 def main_keyboard(crypto, duration):
@@ -378,6 +366,10 @@ def main_keyboard(crypto, duration):
     ])
 
 
+# ==========================================
+# CLAVIER CRYPTO
+# ==========================================
+
 def crypto_keyboard():
 
     keyboard = []
@@ -400,6 +392,10 @@ def crypto_keyboard():
 
     return InlineKeyboardMarkup(keyboard)
 
+
+# ==========================================
+# CLAVIER DURÉE
+# ==========================================
 
 def duration_keyboard():
 
@@ -432,6 +428,10 @@ def duration_keyboard():
     return InlineKeyboardMarkup(keyboard)
 
 
+# ==========================================
+# SÉLECTION
+# ==========================================
+
 def selection_keyboard():
 
     return InlineKeyboardMarkup([
@@ -449,10 +449,6 @@ def selection_keyboard():
         ]
     ])
 
-
-# ==========================================
-# SÉLECTION
-# ==========================================
 
 async def show_selection(message, context):
 
@@ -483,7 +479,6 @@ async def show_panel(message, context):
     duration = context.user_data.get("duration")
 
     if not crypto or not duration:
-
         await show_selection(message, context)
         return
 
@@ -521,6 +516,20 @@ async def show_panel(message, context):
 
 
 # ==========================================
+# RÉINITIALISATION
+# ==========================================
+
+async def reset_panel(message, context):
+
+    context.user_data.clear()
+
+    await message.edit_text(
+        "Choisis une crypto et une durée.",
+        reply_markup=selection_keyboard()
+    )
+
+
+# ==========================================
 # COMMANDES
 # ==========================================
 
@@ -545,7 +554,7 @@ async def menu(update, context):
 
 
 # ==========================================
-# GESTION DES BOUTONS
+# BOUTONS
 # ==========================================
 
 async def button_handler(update, context):
@@ -556,13 +565,17 @@ async def button_handler(update, context):
 
     data = query.data
 
+    if data == "refresh":
+
+        await reset_panel(query.message, context)
+        return
+
     if data == "menu_crypto":
 
         await query.edit_message_text(
             "Choisis ta crypto :",
             reply_markup=crypto_keyboard()
         )
-
         return
 
     if data == "menu_duration":
@@ -571,7 +584,6 @@ async def button_handler(update, context):
             "Choisis la durée :",
             reply_markup=duration_keyboard()
         )
-
         return
 
     if data == "back":
@@ -599,11 +611,6 @@ async def button_handler(update, context):
 
         if duration in DURATIONS:
             context.user_data["duration"] = duration
-
-    elif data == "refresh":
-
-        await show_panel(query.message, context)
-        return
 
     crypto = context.user_data.get("crypto")
     duration = context.user_data.get("duration")
