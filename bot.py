@@ -1,9 +1,11 @@
+
 import os
-import logging
 import asyncio
 import requests
 import pandas as pd
-import numpy as np
+
+from io import BytesIO
+from PIL import Image, ImageDraw, ImageFont
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -16,199 +18,404 @@ from telegram.ext import (
 TOKEN = os.getenv("TOKEN")
 
 if not TOKEN:
-    raise RuntimeError("La variable TOKEN est manquante sur Render.")
+    raise RuntimeError("La variable TOKEN est manquante.")
 
-logging.basicConfig(level=logging.INFO)
+BINANCE_URL = "https://api.binance.com/api/v3/klines"
 
 PAIRS = {
-    "Bitcoin": "BTC-USD",
-    "Ethereum": "ETH-USD",
-    "Solana": "SOL-USD",
-    "XRP": "XRP-USD",
-    "EUR/USD": "EURUSD=X",
-    "GBP/USD": "GBPUSD=X",
-    "USD/JPY": "JPY=X"
+    "BTC": "BTCUSDT",
+    "ETH": "ETHUSDT",
+    "SOL": "SOLUSDT",
+    "XRP": "XRPUSDT"
 }
 
-HISTORY = {}
+HORIZONS = {
+    "1 minute": "1m",
+    "5 minutes": "5m",
+    "15 minutes": "15m",
+    "30 minutes": "30m",
+    "1 heure": "1h",
+    "2 heures": "2h",
+    "4 heures": "4h",
+    "12 heures": "12h",
+    "24 heures": "1d",
+    "7 jours": "1w"
+}
 
 
-def market_data(symbol):
-    url = (
-        "https://query1.finance.yahoo.com/v8/finance/chart/"
-        f"{symbol}?range=5d&interval=15m"
-    )
+def main_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("₿ Bitcoin", callback_data="pair:BTC")],
+        [InlineKeyboardButton("Ξ Ethereum", callback_data="pair:ETH")],
+        [InlineKeyboardButton("◎ Solana", callback_data="pair:SOL")],
+        [InlineKeyboardButton("XRP", callback_data="pair:XRP")]
+    ])
 
+
+def horizon_keyboard():
+    labels = list(HORIZONS.keys())
+    buttons = []
+
+    for i in range(0, len(labels), 2):
+        buttons.append([
+            InlineKeyboardButton(
+                label,
+                callback_data=f"horizon:{label}"
+            )
+            for label in labels[i:i + 2]
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            "↩ Retour",
+            callback_data="back"
+        )
+    ])
+
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_market_data(symbol, interval):
     response = requests.get(
-        url,
-        headers={"User-Agent": "Mozilla/5.0"},
+        BINANCE_URL,
+        params={
+            "symbol": symbol,
+            "interval": interval,
+            "limit": 150
+        },
         timeout=20
     )
+
     response.raise_for_status()
+    raw = response.json()
 
-    result = response.json()["chart"]["result"][0]
-    values = result["indicators"]["quote"][0]["close"]
+    if not isinstance(raw, list) or len(raw) < 30:
+        raise ValueError("Données de marché insuffisantes.")
 
-    return pd.Series(values).dropna()
+    df = pd.DataFrame(raw, columns=[
+        "time", "open", "high", "low", "close",
+        "volume", "close_time", "quote_volume",
+        "trades", "buy_volume", "buy_quote", "ignore"
+    ])
+
+    for column in ["open", "high", "low", "close", "volume"]:
+        df[column] = pd.to_numeric(df[column])
+
+    df["time"] = pd.to_datetime(
+        df["time"],
+        unit="ms",
+        utc=True
+    )
+
+    return df
 
 
-def analyze(symbol):
-    prices = market_data(symbol)
+def calculate_analysis(df):
+    close = df["close"]
 
-    if len(prices) < 30:
-        raise ValueError("Données insuffisantes")
+    df["EMA9"] = close.ewm(
+        span=9,
+        adjust=False
+    ).mean()
 
-    ema9 = prices.ewm(span=9, adjust=False).mean()
-    ema21 = prices.ewm(span=21, adjust=False).mean()
+    df["EMA21"] = close.ewm(
+        span=21,
+        adjust=False
+    ).mean()
 
-    delta = prices.diff()
-    gains = delta.clip(lower=0).rolling(14).mean()
-    losses = -delta.clip(upper=0).rolling(14).mean()
+    delta = close.diff()
+    gains = delta.clip(lower=0)
+    losses = -delta.clip(upper=0)
 
-    rs = gains / losses.replace(0, np.nan)
-    rsi = 100 - (100 / (1 + rs))
+    avg_gain = gains.rolling(14).mean()
+    avg_loss = losses.rolling(14).mean()
 
-    checks = [
-        ("Tendance EMA", ema9.iloc[-1] > ema21.iloc[-1]),
-        ("Momentum", prices.iloc[-1] > prices.iloc[-5]),
-        ("RSI", rsi.iloc[-1] > 50),
-        ("Moyenne courte", prices.iloc[-1] > ema9.iloc[-1]),
-        ("Moyenne longue", prices.iloc[-1] > ema21.iloc[-1]),
-        ("Structure", prices.iloc[-1] > prices.iloc[-3]),
-        ("Variation", prices.pct_change().iloc[-1] > 0),
-        (
-            "Volatilité modérée",
-            prices.pct_change().tail(10).std() < 0.02
-        )
-    ]
+    rs = avg_gain / avg_loss.replace(0, float("nan"))
 
-    score = sum(bool(value) for _, value in checks)
+    df["RSI"] = 100 - (100 / (1 + rs))
 
-    if score >= 5:
-        direction = "⬆️ TENDANCE À LA HAUSSE"
-    elif score <= 3:
-        direction = "⬇️ TENDANCE À LA BAISSE"
+    ema12 = close.ewm(
+        span=12,
+        adjust=False
+    ).mean()
+
+    ema26 = close.ewm(
+        span=26,
+        adjust=False
+    ).mean()
+
+    df["MACD"] = ema12 - ema26
+
+    df["SIGNAL"] = df["MACD"].ewm(
+        span=9,
+        adjust=False
+    ).mean()
+
+    last = df.iloc[-1]
+    previous = df.iloc[-2]
+
+    score = 0
+
+    if last["EMA9"] > last["EMA21"]:
+        score += 1
+    elif last["EMA9"] < last["EMA21"]:
+        score -= 1
+
+    if last["MACD"] > last["SIGNAL"]:
+        score += 1
+    elif last["MACD"] < last["SIGNAL"]:
+        score -= 1
+
+    if last["close"] > previous["close"]:
+        score += 1
+    elif last["close"] < previous["close"]:
+        score -= 1
+
+    if score >= 2:
+        movement = "HAUSSIER"
+        direction = "UP"
+    elif score <= -2:
+        movement = "BAISSIER"
+        direction = "DOWN"
     else:
-        direction = "↔️ TENDANCE NEUTRE"
+        movement = "NEUTRE"
+        direction = "NEUTRE"
 
-    return direction, score, checks, prices.iloc[-1]
+    return {
+        "price": float(last["close"]),
+        "change": float(
+            (last["close"] - previous["close"])
+            / previous["close"] * 100
+        ),
+        "rsi": float(last["RSI"]),
+        "ema9": float(last["EMA9"]),
+        "ema21": float(last["EMA21"]),
+        "macd": float(last["MACD"]),
+        "signal": float(last["SIGNAL"]),
+        "movement": movement,
+        "direction": direction,
+        "time": last["time"]
+    }
 
 
-def menu():
-    keyboard = [
-        [
-            InlineKeyboardButton("₿ Bitcoin", callback_data="Bitcoin"),
-            InlineKeyboardButton("Ξ Ethereum", callback_data="Ethereum")
-        ],
-        [
-            InlineKeyboardButton("Solana", callback_data="Solana"),
-            InlineKeyboardButton("XRP", callback_data="XRP")
-        ],
-        [
-            InlineKeyboardButton("EUR/USD", callback_data="EUR/USD"),
-            InlineKeyboardButton("GBP/USD", callback_data="GBP/USD")
-        ],
-        [
-            InlineKeyboardButton("USD/JPY", callback_data="USD/JPY")
-        ],
-        [
-            InlineKeyboardButton("📜 Historique", callback_data="HISTORY")
-        ]
-    ]
+def create_arrow_image(direction, pair, horizon):
+    width, height = 1100, 650
 
-    return InlineKeyboardMarkup(keyboard)
+    image = Image.new(
+        "RGB",
+        (width, height),
+        (13, 18, 30)
+    )
+
+    draw = ImageDraw.Draw(image)
+
+    try:
+        font_arrow = ImageFont.truetype(
+            "DejaVuSans.ttf", 340
+        )
+        font_title = ImageFont.truetype(
+            "DejaVuSans.ttf", 65
+        )
+        font_small = ImageFont.truetype(
+            "DejaVuSans.ttf", 35
+        )
+    except OSError:
+        font_arrow = ImageFont.load_default()
+        font_title = ImageFont.load_default()
+        font_small = ImageFont.load_default()
+
+    if direction == "UP":
+        symbol = "↑"
+        color = (34, 220, 125)
+        label = "HAUSSIER"
+    elif direction == "DOWN":
+        symbol = "↓"
+        color = (245, 70, 85)
+        label = "BAISSIER"
+    else:
+        symbol = "→"
+        color = (180, 190, 205)
+        label = "NEUTRE"
+
+    draw.rounded_rectangle(
+        (20, 20, width - 20, height - 20),
+        radius=35,
+        outline=color,
+        width=5
+    )
+
+    draw.text(
+        (width // 2, 285),
+        symbol,
+        font=font_arrow,
+        fill=color,
+        anchor="mm"
+    )
+
+    draw.text(
+        (width // 2, 510),
+        label,
+        font=font_title,
+        fill=color,
+        anchor="mm"
+    )
+
+    draw.text(
+        (width // 2, 575),
+        f"{pair}/USDT  |  {horizon}",
+        font=font_small,
+        fill=(220, 225, 235),
+        anchor="mm"
+    )
+
+    output = BytesIO()
+    image.save(output, format="PNG")
+    output.seek(0)
+
+    return output
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+
     await update.message.reply_text(
-        "🤖 CHATGPT TRADE BOT\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        "Bienvenue dans ton assistant d'analyse de marché !\n\n"
-        "📊 Choisis un marché ci-dessous.\n"
-        "🔬 Analyse basée sur 8 indicateurs.\n"
-        "📜 Consulte ton historique.\n\n"
-        "⚠️ Outil éducatif et simulation uniquement.",
-        reply_markup=menu()
+        "◈ CHATGPT TRADE BOT\n\n"
+        "Analyse descriptive du marché en données réelles.\n\n"
+        "Choisis une cryptomonnaie :",
+        reply_markup=main_keyboard()
     )
 
 
-async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def handle_buttons(update, context):
     query = update.callback_query
     await query.answer()
 
-    if query.data == "HISTORY":
-        records = HISTORY.get(query.from_user.id, [])
-        message = "\n".join(records[-10:]) or "Aucune analyse disponible."
+    data = query.data
+
+    if data == "back":
+        context.user_data.clear()
 
         await query.edit_message_text(
-            "📜 HISTORIQUE\n\n" + message,
-            reply_markup=menu()
+            "Choisis une cryptomonnaie :",
+            reply_markup=main_keyboard()
         )
         return
 
-    pair = query.data
+    if data.startswith("pair:"):
+        pair = data.split(":", 1)[1]
 
-    await query.edit_message_text(
-        f"🔎 Analyse pédagogique de {pair} en cours..."
-    )
+        if pair not in PAIRS:
+            return
 
-    try:
-        direction, score, checks, price = await asyncio.to_thread(
-            analyze, PAIRS[pair]
-        )
-
-        details = "\n".join(
-            ("✅ " if value else "▫️ ") + name
-            for name, value in checks
-        )
-
-        message = (
-            "🤖 CHATGPT TRADE BOT\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            f"📊 Marché : {pair}\n"
-            f"💲 Dernier cours : {price:.5f}\n\n"
-            f"{direction}\n"
-            f"Score indicatif : {score}/8\n\n"
-            "🔬 LES 8 INDICATEURS\n"
-            f"{details}\n\n"
-            "⚠️ Cette analyse est pédagogique. "
-            "Elle ne prédit pas avec certitude les mouvements "
-            "du marché et ne constitue pas un signal de transaction."
-        )
-
-        HISTORY.setdefault(query.from_user.id, []).append(
-            f"{pair} : {direction} ({score}/8)"
-        )
+        context.user_data["pair"] = pair
 
         await query.edit_message_text(
-            message,
-            reply_markup=menu()
+            f"◈ {pair}/USDT\n\n"
+            "Choisis ta durée d'observation :",
+            reply_markup=horizon_keyboard()
         )
+        return
 
-    except Exception:
-        logging.exception("Erreur pendant l'analyse")
+    if data.startswith("horizon:"):
+        horizon = data.split(":", 1)[1]
+
+        if horizon not in HORIZONS:
+            return
+
+        pair = context.user_data.get("pair")
+
+        if not pair:
+            await query.edit_message_text(
+                "Sélectionne d'abord une cryptomonnaie.",
+                reply_markup=main_keyboard()
+            )
+            return
 
         await query.edit_message_text(
-            "❌ Données indisponibles pour le moment.\n"
-            "Réessaie plus tard.",
-            reply_markup=menu()
+            "Récupération des données réelles..."
         )
 
+        try:
+            symbol = PAIRS[pair]
+            interval = HORIZONS[horizon]
 
-async def main():
+            df = await asyncio.to_thread(
+                get_market_data,
+                symbol,
+                interval
+            )
+
+            result = calculate_analysis(df)
+
+            # PREMIER MESSAGE : GRANDE FLÈCHE
+            arrow_image = create_arrow_image(
+                result["direction"],
+                pair,
+                horizon
+            )
+
+            await query.message.reply_photo(
+                photo=arrow_image,
+                caption="◈ LECTURE DU MARCHÉ"
+            )
+
+            # DEUXIÈME MESSAGE : PANNEAU D'ANALYSE
+            panel = (
+                "━━━━━━━━━━━━━━━━━━\n"
+                "◈ CHATGPT TRADE BOT\n"
+                "━━━━━━━━━━━━━━━━━━\n\n"
+                f"Crypto : {pair}/USDT\n"
+                f"Durée : {horizon}\n\n"
+                "📊 DONNÉES RÉELLES\n\n"
+                f"Prix : {result['price']:.8f} USDT\n"
+                f"Variation : {result['change']:+.3f}%\n\n"
+                "📈 INDICATEURS\n\n"
+                f"RSI 14 : {result['rsi']:.2f}\n"
+                f"EMA 9 : {result['ema9']:.8f}\n"
+                f"EMA 21 : {result['ema21']:.8f}\n"
+                f"MACD : {result['macd']:.8f}\n"
+                f"Signal MACD : {result['signal']:.8f}\n\n"
+                f"Lecture : {result['movement']}\n"
+                f"Dernière bougie : "
+                f"{result['time'].strftime('%d/%m/%Y %H:%M UTC')}\n\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "Source : Binance API\n"
+                "Lecture descriptive, non prédictive.\n"
+                "Aucune garantie de mouvement futur."
+            )
+
+            await query.message.reply_text(
+                panel,
+                reply_markup=InlineKeyboardMarkup([
+                    [
+                        InlineKeyboardButton(
+                            "↻ Nouvelle analyse",
+                            callback_data="back"
+                        )
+                    ]
+                ])
+            )
+
+        except Exception as error:
+            await query.message.reply_text(
+                "⚠️ Erreur de récupération des données.\n"
+                "Réessaie dans quelques instants.\n\n"
+                f"Détail : {str(error)[:200]}"
+            )
+
+
+def main():
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CallbackQueryHandler(buttons))
+    app.add_handler(
+        CallbackQueryHandler(handle_buttons)
+    )
 
-    logging.info("CHATGPT TRADE BOT démarré")
+    print("CHATGPT TRADE BOT démarré.")
 
-    await app.initialize()
-    await app.start()
-    await app.updater.start_polling()
-
-    await asyncio.Event().wait()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
