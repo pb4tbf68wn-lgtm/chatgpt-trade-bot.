@@ -1,13 +1,11 @@
 
 
 import os
-import io
 import asyncio
 import logging
 import requests
 import pandas as pd
 
-from PIL import Image, ImageDraw, ImageFont
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
@@ -52,106 +50,13 @@ logging.basicConfig(
     level=logging.INFO
 )
 
-# ==================================================
-# OUTILS GRAPHIQUES
-# ==================================================
-
-def get_font(size, bold=False):
-    paths = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-        if bold else
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "arialbd.ttf" if bold else "arial.ttf"
-    ]
-
-    for path in paths:
-        try:
-            return ImageFont.truetype(path, size)
-        except Exception:
-            pass
-
-    return ImageFont.load_default()
-
-
-def draw_centered(draw, text, y, font, fill, width=1100):
-    box = draw.textbbox((0, 0), str(text), font=font)
-    x = (width - (box[2] - box[0])) // 2
-    draw.text((x, y), str(text), font=font, fill=fill)
-
-
-def draw_big_arrow(draw, direction):
-    green = (0, 255, 145)
-    red = (255, 55, 75)
-
-    color = green if direction == "UP" else red
-
-    # Cadre de la flèche
-    draw.rounded_rectangle(
-        (235, 475, 865, 1030),
-        radius=45,
-        fill=(13, 23, 36),
-        outline=color,
-        width=5
-    )
-
-    # Forme géométrique de la flèche
-    if direction == "UP":
-        points = [
-            (550, 535),
-            (790, 775),
-            (660, 775),
-            (660, 960),
-            (440, 960),
-            (440, 775),
-            (310, 775)
-        ]
-    else:
-        points = [
-            (440, 545),
-            (660, 545),
-            (660, 730),
-            (790, 730),
-            (550, 970),
-            (310, 730),
-            (440, 730)
-        ]
-
-    # Ombre et contour
-    shadow = [(x + 9, y + 9) for x, y in points]
-    draw.polygon(shadow, fill=(20, 20, 25))
-
-    draw.polygon(points, fill=color)
-
-    # Reflet intérieur
-    if direction == "UP":
-        inner = [
-            (550, 570),
-            (740, 760),
-            (620, 760),
-            (620, 920),
-            (480, 920),
-            (480, 760),
-            (360, 760)
-        ]
-    else:
-        inner = [
-            (480, 575),
-            (620, 575),
-            (620, 710),
-            (740, 710),
-            (550, 900),
-            (360, 710),
-            (480, 710)
-        ]
-
-    draw.polygon(inner, fill=(255, 255, 255, 35))
-
 
 # ==================================================
 # DONNÉES BINANCE
 # ==================================================
 
 def get_market_data(symbol, interval):
+
     response = requests.get(
         f"{BINANCE_URL}/klines",
         params={
@@ -163,14 +68,16 @@ def get_market_data(symbol, interval):
     )
 
     response.raise_for_status()
-    data = response.json()
 
-    df = pd.DataFrame(data, columns=[
-        "time", "open", "high", "low", "close",
-        "volume", "close_time", "quote_volume",
-        "trades", "taker_buy_base",
-        "taker_buy_quote", "ignore"
-    ])
+    df = pd.DataFrame(
+        response.json(),
+        columns=[
+            "time", "open", "high", "low", "close",
+            "volume", "close_time", "quote_volume",
+            "trades", "taker_buy_base",
+            "taker_buy_quote", "ignore"
+        ]
+    )
 
     for column in ["open", "high", "low", "close", "volume"]:
         df[column] = pd.to_numeric(df[column])
@@ -179,6 +86,7 @@ def get_market_data(symbol, interval):
 
 
 def get_ticker(symbol):
+
     response = requests.get(
         f"{BINANCE_URL}/ticker/24hr",
         params={"symbol": symbol},
@@ -186,6 +94,7 @@ def get_ticker(symbol):
     )
 
     response.raise_for_status()
+
     return response.json()
 
 
@@ -194,10 +103,18 @@ def get_ticker(symbol):
 # ==================================================
 
 def calculate_indicators(df):
+
     close = df["close"]
 
-    df["EMA9"] = close.ewm(span=9, adjust=False).mean()
-    df["EMA21"] = close.ewm(span=21, adjust=False).mean()
+    df["EMA9"] = close.ewm(
+        span=9,
+        adjust=False
+    ).mean()
+
+    df["EMA21"] = close.ewm(
+        span=21,
+        adjust=False
+    ).mean()
 
     delta = close.diff()
 
@@ -218,10 +135,18 @@ def calculate_indicators(df):
 
     df["RSI"] = 100 - (100 / (1 + rs))
 
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
+    ema12 = close.ewm(
+        span=12,
+        adjust=False
+    ).mean()
+
+    ema26 = close.ewm(
+        span=26,
+        adjust=False
+    ).mean()
 
     df["MACD"] = ema12 - ema26
+
     df["SIGNAL"] = df["MACD"].ewm(
         span=9,
         adjust=False
@@ -230,7 +155,12 @@ def calculate_indicators(df):
     return df
 
 
+# ==================================================
+# LECTURE TECHNIQUE DES INDICATEURS
+# ==================================================
+
 def classify_trend(df):
+
     last = df.iloc[-1]
 
     score = 0
@@ -250,193 +180,17 @@ def classify_trend(df):
     else:
         score -= 1
 
-    return "UP" if score >= 0 else "DOWN", score
+    direction = "UP" if score >= 0 else "DOWN"
+
+    return direction, score
 
 
 # ==================================================
-# CRÉATION DU PANNEAU
+# ANALYSE COMPLÈTE
 # ==================================================
 
-def create_panel(crypto, duration, df, ticker):
-    width, height = 1100, 1450
+def generate_analysis(crypto, duration):
 
-    image = Image.new(
-        "RGB",
-        (width, height),
-        (7, 12, 23)
-    )
-
-    draw = ImageDraw.Draw(image)
-
-    last = df.iloc[-1]
-
-    price = float(last["close"])
-    change = float(ticker["priceChangePercent"])
-    volume = float(last["volume"])
-    rsi = float(last["RSI"])
-    ema9 = float(last["EMA9"])
-    ema21 = float(last["EMA21"])
-    macd = float(last["MACD"])
-    signal = float(last["SIGNAL"])
-
-    direction, score = classify_trend(df)
-
-    green = (0, 255, 145)
-    red = (255, 65, 80)
-    white = (245, 248, 255)
-    grey = (145, 160, 180)
-
-    color = green if direction == "UP" else red
-
-    # En-tête
-    draw_centered(
-        draw,
-        "CHATGPT TRADE BOT",
-        45,
-        get_font(48, True),
-        white
-    )
-
-    draw_centered(
-        draw,
-        "MARKET ANALYSIS PANEL",
-        110,
-        get_font(22, True),
-        grey
-    )
-
-    draw.line(
-        (100, 165, 1000, 165),
-        fill=(45, 60, 80),
-        width=3
-    )
-
-    # Crypto et durée
-    draw_centered(
-        draw,
-        crypto,
-        205,
-        get_font(65, True),
-        white
-    )
-
-    draw_centered(
-        draw,
-        duration,
-        290,
-        get_font(30, True),
-        grey
-    )
-
-    # Prix
-    draw_centered(
-        draw,
-        f"{price:,.4f} USDT",
-        365,
-        get_font(53, True),
-        white
-    )
-
-    change_text = f"24H : {change:+.2f}%"
-
-    draw_centered(
-        draw,
-        change_text,
-        430,
-        get_font(27, True),
-        green if change >= 0 else red
-    )
-
-    # Grande flèche
-    draw_big_arrow(draw, direction)
-
-    # Libellé de lecture
-    label = (
-        "MOMENTUM HAUSSIER"
-        if direction == "UP"
-        else "MOMENTUM BAISSIER"
-    )
-
-    draw_centered(
-        draw,
-        label,
-        1060,
-        get_font(31, True),
-        color
-    )
-
-    # Indicateurs
-    draw.rounded_rectangle(
-        (85, 1120, 1015, 1350),
-        radius=28,
-        fill=(14, 23, 38),
-        outline=(45, 60, 80),
-        width=3
-    )
-
-    draw.text(
-        (125, 1150),
-        f"RSI 14 : {rsi:.2f}",
-        font=get_font(25, True),
-        fill=white
-    )
-
-    draw.text(
-        (580, 1150),
-        f"EMA 9 : {ema9:.4f}",
-        font=get_font(23),
-        fill=white
-    )
-
-    draw.text(
-        (125, 1210),
-        f"MACD : {macd:.5f}",
-        font=get_font(23),
-        fill=white
-    )
-
-    draw.text(
-        (580, 1210),
-        f"EMA 21 : {ema21:.4f}",
-        font=get_font(23),
-        fill=white
-    )
-
-    draw.text(
-        (125, 1270),
-        f"Signal MACD : {signal:.5f}",
-        font=get_font(23),
-        fill=grey
-    )
-
-    draw.text(
-        (580, 1270),
-        f"Volume : {volume:,.2f}",
-        font=get_font(23),
-        fill=grey
-    )
-
-    draw_centered(
-        draw,
-        "Lecture technique descriptive - pas une prediction",
-        1380,
-        get_font(17),
-        grey
-    )
-
-    output = io.BytesIO()
-
-    image.save(output, format="PNG")
-    output.seek(0)
-
-    return output, direction, score, price, change
-
-
-# ==================================================
-# GÉNÉRATION COMPLÈTE
-# ==================================================
-
-def generate_panel(crypto, duration):
     symbol = CRYPTOS[crypto]
     interval = DURATIONS[duration]
 
@@ -445,48 +199,139 @@ def generate_panel(crypto, duration):
 
     df = calculate_indicators(df)
 
-    return create_panel(
-        crypto,
-        duration,
-        df,
-        ticker
+    last = df.iloc[-1]
+
+    direction, score = classify_trend(df)
+
+    return {
+        "crypto": crypto,
+        "duration": duration,
+        "price": float(last["close"]),
+        "change": float(ticker["priceChangePercent"]),
+        "volume": float(last["volume"]),
+        "rsi": float(last["RSI"]),
+        "ema9": float(last["EMA9"]),
+        "ema21": float(last["EMA21"]),
+        "macd": float(last["MACD"]),
+        "signal": float(last["SIGNAL"]),
+        "direction": direction,
+        "score": score
+    }
+
+
+# ==================================================
+# GRANDE FLÈCHE UNIQUE
+# ==================================================
+
+def create_arrow(direction):
+
+    if direction == "UP":
+        return (
+            "🟢\n\n"
+            "⬆️\n\n"
+            "HAUSSIER"
+        )
+
+    return (
+        "🔴\n\n"
+        "⬇️\n\n"
+        "BAISSIER"
     )
 
 
 # ==================================================
-# MENUS TELEGRAM
+# PANNEAU TEXTE
 # ==================================================
 
-def get_keyboard(crypto, duration):
-    keyboard = []
+def create_panel(data):
 
-    keyboard.append([
-        InlineKeyboardButton(
-            f"₿ {crypto}",
-            callback_data="crypto_menu"
-        ),
-        InlineKeyboardButton(
-            f"⏱ {duration}",
-            callback_data="duration_menu"
-        )
-    ])
+    arrow = create_arrow(data["direction"])
 
-    keyboard.append([
-        InlineKeyboardButton(
-            "🔄 Actualiser le panneau",
-            callback_data="refresh"
-        )
-    ])
+    message = (
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "      CHATGPT TRADE BOT\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"💎 {data['crypto']} / USDT\n"
+        f"⏱ DURÉE : {data['duration']}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "         PRIX ACTUEL\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"💰 {data['price']:,.4f} USDT\n"
+        f"📊 Variation 24h : {data['change']:+.2f}%\n\n"
+
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "       ANALYSE TECHNIQUE\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"{arrow}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "        INDICATEURS\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"📍 RSI 14 : {data['rsi']:.2f}\n"
+        f"📈 EMA 9 : {data['ema9']:.4f}\n"
+        f"📉 EMA 21 : {data['ema21']:.4f}\n"
+        f"〽️ MACD : {data['macd']:.5f}\n"
+        f"📊 Signal : {data['signal']:.5f}\n"
+        f"📦 Volume : {data['volume']:,.2f}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"Score indicatif : {data['score']:+d}/3\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+
+        "Lecture descriptive des indicateurs.\n"
+        "La flèche ne constitue pas une prédiction."
+    )
+
+    return message
+
+
+# ==================================================
+# MENU DE SÉLECTION INITIAL
+# ==================================================
+
+def selection_keyboard(crypto=None, duration=None):
+
+    crypto_label = crypto if crypto else "Choisir crypto"
+    duration_label = duration if duration else "Choisir durée"
+
+    keyboard = [
+
+        [
+            InlineKeyboardButton(
+                f"💎 {crypto_label}",
+                callback_data="crypto_menu"
+            )
+        ],
+
+        [
+            InlineKeyboardButton(
+                f"⏱ {duration_label}",
+                callback_data="duration_menu"
+            )
+        ]
+
+    ]
 
     return InlineKeyboardMarkup(keyboard)
 
 
+# ==================================================
+# MENU CRYPTO
+# ==================================================
+
 def crypto_keyboard():
+
     keyboard = []
 
     row = []
 
     for crypto in CRYPTOS:
+
         row.append(
             InlineKeyboardButton(
                 crypto,
@@ -499,15 +344,22 @@ def crypto_keyboard():
     return InlineKeyboardMarkup(keyboard)
 
 
+# ==================================================
+# MENU DURÉE
+# ==================================================
+
 def duration_keyboard():
+
     keyboard = []
 
     items = list(DURATIONS.keys())
 
     for i in range(0, len(items), 2):
+
         row = []
 
         for duration in items[i:i + 2]:
+
             row.append(
                 InlineKeyboardButton(
                     duration,
@@ -521,81 +373,206 @@ def duration_keyboard():
 
 
 # ==================================================
-# ENVOI DIRECT DU PANNEAU
+# CLAVIER DU PANNEAU
 # ==================================================
 
-async def send_panel(chat_id, context, crypto, duration):
+def get_keyboard(crypto, duration):
+
+    keyboard = [
+
+        [
+            InlineKeyboardButton(
+                f"💎 {crypto}",
+                callback_data="crypto_menu"
+            ),
+
+            InlineKeyboardButton(
+                f"⏱ {duration}",
+                callback_data="duration_menu"
+            )
+        ],
+
+        [
+            InlineKeyboardButton(
+                "🔄 ACTUALISER",
+                callback_data="refresh"
+            )
+        ]
+
+    ]
+
+    return InlineKeyboardMarkup(keyboard)
+
+
+# ==================================================
+# MESSAGE AVANT SÉLECTION
+# ==================================================
+
+async def show_selection(
+    chat_id,
+    context,
+    message_id=None
+):
+
+    crypto = context.user_data.get("crypto")
+    duration = context.user_data.get("duration")
+
+    crypto_text = crypto if crypto else "Non sélectionnée"
+    duration_text = duration if duration else "Non sélectionnée"
+
+    message = (
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "      CHATGPT TRADE BOT\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+
+        "⚙️ CONFIGURATION DE L'ANALYSE\n\n"
+
+        f"💎 Cryptomonnaie : {crypto_text}\n"
+        f"⏱ Durée : {duration_text}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+
+        "Choisis ta cryptomonnaie et ta durée.\n\n"
+
+        "La flèche et l'analyse apparaîtront "
+        "uniquement après les deux sélections."
+    )
+
+    keyboard = selection_keyboard(
+        crypto,
+        duration
+    )
+
+    if message_id:
+
+        try:
+
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=message,
+                reply_markup=keyboard
+            )
+
+            return
+
+        except Exception as error:
+
+            if "Message is not modified" in str(error):
+                return
+
+            logging.warning(
+                "Modification impossible : %s",
+                error
+            )
+
+    sent = await context.bot.send_message(
+        chat_id=chat_id,
+        text=message,
+        reply_markup=keyboard
+    )
+
+    context.user_data["panel_message_id"] = sent.message_id
+
+
+# ==================================================
+# AFFICHAGE DU PANNEAU APRÈS LES DEUX CHOIX
+# ==================================================
+
+async def send_panel(
+    chat_id,
+    context,
+    crypto,
+    duration,
+    message_id=None
+):
+
     try:
-        panel, direction, score, price, change = (
-            await asyncio.to_thread(
-                generate_panel,
-                crypto,
-                duration
-            )
+
+        data = await asyncio.to_thread(
+            generate_analysis,
+            crypto,
+            duration
         )
 
-        caption = (
-            f"📊 {crypto} / {duration}\n"
-            f"💰 Prix : {price:,.4f} USDT\n"
-            f"📈 Variation 24h : {change:+.2f}%\n"
-            f"🔎 Score indicatif : {score:+d}/3\n\n"
-            "Lecture technique descriptive, "
-            "sans recommandation d'achat ou de vente."
+        message = create_panel(data)
+
+        keyboard = get_keyboard(
+            crypto,
+            duration
         )
 
-        await context.bot.send_photo(
+        if message_id:
+
+            try:
+
+                await context.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=message,
+                    reply_markup=keyboard
+                )
+
+                return
+
+            except Exception as error:
+
+                if "Message is not modified" in str(error):
+                    return
+
+                logging.warning(
+                    "Modification impossible : %s",
+                    error
+                )
+
+        sent = await context.bot.send_message(
             chat_id=chat_id,
-            photo=panel,
-            caption=caption,
-            reply_markup=get_keyboard(
-                crypto,
-                duration
-            )
+            text=message,
+            reply_markup=keyboard
         )
+
+        context.user_data["panel_message_id"] = sent.message_id
 
     except Exception as error:
-        logging.exception("Erreur de génération du panneau")
+
+        logging.exception("Erreur analyse")
 
         await context.bot.send_message(
             chat_id=chat_id,
             text=(
-                "❌ Impossible de générer le panneau.\n"
+                "❌ Impossible de récupérer les données Binance.\n"
                 f"Erreur : {error}"
             )
         )
 
 
 # ==================================================
-# COMMANDES
+# COMMANDE START
 # ==================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["crypto"] = "BTC"
-    context.user_data["duration"] = "5 minutes"
 
-    await update.message.reply_text(
-        "🚀 Bienvenue sur CHATGPT TRADE BOT\n\n"
-        "Choisis une crypto et une durée pour afficher "
-        "son panneau d'analyse technique."
-    )
+    context.user_data.pop("crypto", None)
+    context.user_data.pop("duration", None)
 
-    await send_panel(
+    await show_selection(
         update.effective_chat.id,
-        context,
-        "BTC",
-        "5 minutes"
+        context
     )
 
+
+# ==================================================
+# COMMANDE MENU
+# ==================================================
 
 async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    crypto = context.user_data.get("crypto", "BTC")
-    duration = context.user_data.get("duration", "5 minutes")
 
-    await send_panel(
+    context.user_data.pop("crypto", None)
+    context.user_data.pop("duration", None)
+
+    await show_selection(
         update.effective_chat.id,
-        context,
-        crypto,
-        duration
+        context
     )
 
 
@@ -607,47 +584,103 @@ async def button_handler(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
+
     query = update.callback_query
+
     await query.answer()
 
     data = query.data
 
-    crypto = context.user_data.get("crypto", "BTC")
-    duration = context.user_data.get("duration", "5 minutes")
+    chat_id = query.message.chat_id
+    message_id = query.message.message_id
+
+    # OUVRIR LE MENU CRYPTO
 
     if data == "crypto_menu":
-        await query.message.reply_text(
-            "Choisis une crypto :",
+
+        await query.edit_message_reply_markup(
             reply_markup=crypto_keyboard()
         )
+
         return
+
+    # OUVRIR LE MENU DURÉE
 
     if data == "duration_menu":
-        await query.message.reply_text(
-            "Choisis une durée :",
+
+        await query.edit_message_reply_markup(
             reply_markup=duration_keyboard()
         )
+
         return
+
+    # CHOIX DE LA CRYPTO
 
     if data.startswith("crypto_"):
+
         crypto = data.replace("crypto_", "")
+
+        if crypto not in CRYPTOS:
+            return
+
         context.user_data["crypto"] = crypto
 
+    # CHOIX DE LA DURÉE
+
     elif data.startswith("duration_"):
+
         duration = data.replace("duration_", "")
+
+        if duration not in DURATIONS:
+            return
+
         context.user_data["duration"] = duration
 
+    # ACTUALISATION
+
     elif data == "refresh":
-        pass
+
+        crypto = context.user_data.get("crypto")
+        duration = context.user_data.get("duration")
+
+        if not crypto or not duration:
+
+            await show_selection(
+                chat_id,
+                context,
+                message_id
+            )
+
+            return
 
     else:
+
         return
 
+    # VÉRIFIER LES DEUX SÉLECTIONS
+
+    crypto = context.user_data.get("crypto")
+    duration = context.user_data.get("duration")
+
+    if not crypto or not duration:
+
+        await show_selection(
+            chat_id,
+            context,
+            message_id
+        )
+
+        return
+
+    # LES DEUX CHOIX SONT FAITS :
+    # AFFICHER L'ANALYSE ET LA FLÈCHE
+
     await send_panel(
-        query.message.chat_id,
+        chat_id,
         context,
         crypto,
-        duration
+        duration,
+        message_id
     )
 
 
@@ -656,10 +689,16 @@ async def button_handler(
 # ==================================================
 
 def main():
+
     app = Application.builder().token(TOKEN).build()
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("menu", menu))
+    app.add_handler(
+        CommandHandler("start", start)
+    )
+
+    app.add_handler(
+        CommandHandler("menu", menu)
+    )
 
     app.add_handler(
         CallbackQueryHandler(button_handler)
