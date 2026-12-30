@@ -1,5 +1,4 @@
 
-
 import os
 import logging
 import asyncio
@@ -13,15 +12,21 @@ from telegram.ext import (
     ContextTypes
 )
 
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
 TOKEN = os.getenv("TOKEN")
 
 if not TOKEN:
     raise RuntimeError("Variable TOKEN manquante.")
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
 
 CG_URL = "https://api.coingecko.com/api/v3"
-PAPRIKA_URL = "https://api.coinpaprika.com/v1"
 BINANCE_URL = "https://api.binance.com/api/v3"
 
 DURATIONS = {
@@ -35,6 +40,7 @@ DURATIONS = {
 }
 
 PAGE_SIZE = 8
+
 coin_cache = []
 binance_symbols = set()
 
@@ -44,13 +50,18 @@ binance_symbols = set()
 # ==========================================
 
 def get_json(url, params=None):
+
     response = requests.get(
         url,
         params=params,
-        timeout=20,
-        headers={"User-Agent": "ChatGPTTradeBot/1.0"}
+        timeout=15,
+        headers={
+            "User-Agent": "ChatGPTTradeBot/2.0"
+        }
     )
+
     response.raise_for_status()
+
     return response.json()
 
 
@@ -59,6 +70,7 @@ def get_json(url, params=None):
 # ==========================================
 
 def load_coins():
+
     global coin_cache
 
     coins = get_json(
@@ -74,21 +86,24 @@ def load_coins():
 
     coin_cache = [
         {
-            "id": c["id"],
-            "name": c["name"],
-            "symbol": c["symbol"].upper(),
-            "price": c.get("current_price")
+            "id": coin["id"],
+            "name": coin["name"],
+            "symbol": coin["symbol"].upper(),
+            "price": coin.get("current_price")
         }
-        for c in coins
+        for coin in coins
     ]
 
     return coin_cache
 
 
 def load_binance_symbols():
+
     global binance_symbols
 
-    data = get_json(f"{BINANCE_URL}/exchangeInfo")
+    data = get_json(
+        f"{BINANCE_URL}/exchangeInfo"
+    )
 
     binance_symbols = {
         item["symbol"]
@@ -99,64 +114,91 @@ def load_binance_symbols():
 
 
 # ==========================================
-# COMPARAISON DES SOURCES
+# PRIX COINGECKO
 # ==========================================
 
-def get_source_prices(coin):
+def get_current_price(coin):
 
-    prices = {}
+    data = get_json(
+        f"{CG_URL}/simple/price",
+        {
+            "ids": coin["id"],
+            "vs_currencies": "usd"
+        }
+    )
 
-    # CoinGecko
-    if coin.get("price") is not None:
-        prices["CoinGecko"] = float(coin["price"])
+    price = data.get(
+        coin["id"], {}
+    ).get("usd")
 
-    # CoinPaprika
-    try:
-        tickers = get_json(
-            f"{PAPRIKA_URL}/tickers/{coin['symbol'].lower()}",
-            {"quotes": "USD"}
+    if price is None or float(price) <= 0:
+        raise ValueError("Prix CoinGecko indisponible.")
+
+    return float(price)
+
+
+# ==========================================
+# INDICATEURS
+# ==========================================
+
+def calculate_ema(values, period):
+
+    if len(values) < period:
+        raise ValueError("Historique EMA insuffisant.")
+
+    multiplier = 2 / (period + 1)
+
+    result = sum(values[:period]) / period
+
+    for value in values[period:]:
+
+        result = (
+            value * multiplier
+            + result * (1 - multiplier)
         )
 
-        # Recherche exacte du symbole et du nom
-        if (
-            tickers.get("symbol", "").upper() == coin["symbol"]
-            and tickers.get("name", "").lower()
-            == coin["name"].lower()
-        ):
-            price = tickers.get("quotes", {}).get(
-                "USD", {}
-            ).get("price")
-
-            if price is not None:
-                prices["CoinPaprika"] = float(price)
-
-    except Exception:
-        logging.warning("CoinPaprika indisponible pour %s", coin["symbol"])
-
-    return prices
+    return result
 
 
-def validate_prices(prices):
+def calculate_rsi(values, period=14):
 
-    if len(prices) < 2:
-        return False
+    if len(values) < period + 1:
+        raise ValueError("Historique RSI insuffisant.")
 
-    values = list(prices.values())
+    changes = [
+        values[i] - values[i - 1]
+        for i in range(1, len(values))
+    ]
 
-    average = sum(values) / len(values)
+    recent = changes[-period:]
 
-    if average <= 0:
-        return False
+    gains = [
+        max(change, 0)
+        for change in recent
+    ]
 
-    difference = (
-        (max(values) - min(values)) / average
-    ) * 100
+    losses = [
+        max(-change, 0)
+        for change in recent
+    ]
 
-    return difference <= 3
+    average_gain = sum(gains) / period
+    average_loss = sum(losses) / period
+
+    if average_loss == 0:
+
+        if average_gain == 0:
+            return 50
+
+        return 100
+
+    rs = average_gain / average_loss
+
+    return 100 - (100 / (1 + rs))
 
 
 # ==========================================
-# ANALYSE HISTORIQUE BINANCE
+# DONNÉES HISTORIQUES BINANCE
 # ==========================================
 
 def get_market_observation(coin, interval):
@@ -164,7 +206,10 @@ def get_market_observation(coin, interval):
     symbol = coin["symbol"] + "USDT"
 
     if symbol not in binance_symbols:
-        raise ValueError("Paire Binance indisponible.")
+
+        raise ValueError(
+            "Paire Binance indisponible pour cet actif."
+        )
 
     candles = get_json(
         f"{BINANCE_URL}/klines",
@@ -175,88 +220,95 @@ def get_market_observation(coin, interval):
         }
     )
 
-    if len(candles) < 30:
-        raise ValueError("Historique insuffisant.")
+    if not candles or len(candles) < 30:
 
-    # Bougies terminées uniquement
+        raise ValueError(
+            "Historique insuffisant."
+        )
+
+    # On ignore la bougie qui n'est pas encore terminée.
     candles = candles[:-1]
 
-    closes = [float(c[4]) for c in candles]
+    if len(candles) < 30:
+        raise ValueError("Pas assez de bougies terminées.")
 
-    # EMA
-    def calculate_ema(values, period):
-        multiplier = 2 / (period + 1)
-        result = values[0]
+    closes = [
+        float(candle[4])
+        for candle in candles
+    ]
 
-        for value in values[1:]:
-            result = (
-                value * multiplier
-                + result * (1 - multiplier)
-            )
-
-        return result
+    volumes = [
+        float(candle[5])
+        for candle in candles
+    ]
 
     ema9 = calculate_ema(closes, 9)
     ema21 = calculate_ema(closes, 21)
 
-    # RSI simplifié
-    changes = [
-        closes[i] - closes[i - 1]
-        for i in range(1, len(closes))
-    ]
+    rsi = calculate_rsi(closes, 14)
 
-    gains = [max(x, 0) for x in changes[-14:]]
-    losses = [max(-x, 0) for x in changes[-14:]]
-
-    avg_gain = sum(gains) / 14
-    avg_loss = sum(losses) / 14
-
-    if avg_loss == 0:
-        rsi = 100
-    else:
-        rs = avg_gain / avg_loss
-        rsi = 100 - 100 / (1 + rs)
-
-    # Mouvement historique observé
+    # Comparaison du mouvement récent.
     movement = closes[-1] - closes[-4]
 
+    # Volume récent comparé à la moyenne précédente.
+    recent_volume = sum(volumes[-3:]) / 3
+
+    previous_volumes = volumes[-23:-3]
+
+    average_volume = (
+        sum(previous_volumes) / len(previous_volumes)
+        if previous_volumes
+        else 0
+    )
+
     return {
+        "price": closes[-1],
         "ema9": ema9,
         "ema21": ema21,
         "rsi": rsi,
-        "movement": movement
+        "movement": movement,
+        "volume": recent_volume,
+        "average_volume": average_volume
     }
 
 
+# ==========================================
+# OBSERVATION DE TENDANCE
+# ==========================================
+
 def analyze_coin(coin, interval):
 
-    prices = get_source_prices(coin)
+    # Vérification du prix actuel.
+    current_price = get_current_price(coin)
 
-    if not validate_prices(prices):
-        raise ValueError(
-            "Sources insuffisantes ou prix incohérents."
-        )
-
+    # Historique Binance.
     observation = get_market_observation(
         coin,
         interval
     )
 
-    # Direction descriptive, avec confirmation EMA et RSI.
+    if current_price <= 0:
+        raise ValueError("Prix invalide.")
+
+    # Tendance haussière observée.
     if (
         observation["movement"] > 0
         and observation["ema9"] > observation["ema21"]
         and observation["rsi"] > 50
     ):
+
         return "UP"
 
+    # Tendance baissière observée.
     if (
         observation["movement"] < 0
         and observation["ema9"] < observation["ema21"]
         and observation["rsi"] < 50
     ):
+
         return "DOWN"
 
+    # Indicateurs contradictoires ou tendance incertaine.
     return "MIXED"
 
 
@@ -265,46 +317,58 @@ def analyze_coin(coin, interval):
 # ==========================================
 
 def main_keyboard():
+
     return InlineKeyboardMarkup([
+
         [
             InlineKeyboardButton(
                 "🔎 Choisir une crypto",
                 callback_data="coins_0"
             )
         ],
+
         [
             InlineKeyboardButton(
                 "⏱ Choisir la durée",
                 callback_data="durations"
             )
         ],
+
         [
             InlineKeyboardButton(
                 "🔄 Réinitialiser",
                 callback_data="reset"
             )
         ]
+
     ])
 
 
 def coin_keyboard(page):
 
     start = page * PAGE_SIZE
-    selected = coin_cache[start:start + PAGE_SIZE]
+
+    selected = coin_cache[
+        start:start + PAGE_SIZE
+    ]
 
     keyboard = []
 
     for coin in selected:
+
         keyboard.append([
+
             InlineKeyboardButton(
                 f"{coin['name']} ({coin['symbol']})",
                 callback_data=f"coin_{coin['id']}"
             )
+
         ])
 
     navigation = []
 
     if page > 0:
+
         navigation.append(
             InlineKeyboardButton(
                 "⬅️",
@@ -313,6 +377,7 @@ def coin_keyboard(page):
         )
 
     if start + PAGE_SIZE < len(coin_cache):
+
         navigation.append(
             InlineKeyboardButton(
                 "➡️",
@@ -324,10 +389,12 @@ def coin_keyboard(page):
         keyboard.append(navigation)
 
     keyboard.append([
+
         InlineKeyboardButton(
             "⬅️ Retour",
             callback_data="home"
         )
+
     ])
 
     return InlineKeyboardMarkup(keyboard)
@@ -338,31 +405,65 @@ def duration_keyboard():
     keyboard = []
 
     for key, label in DURATIONS.items():
+
         keyboard.append([
+
             InlineKeyboardButton(
                 label,
                 callback_data=f"time_{key}"
             )
+
         ])
 
     keyboard.append([
+
         InlineKeyboardButton(
             "⬅️ Retour",
             callback_data="home"
         )
+
     ])
 
     return InlineKeyboardMarkup(keyboard)
 
 
+def arrow_keyboard():
+
+    return InlineKeyboardMarkup([
+
+        [
+            InlineKeyboardButton(
+                "🔎 Changer crypto",
+                callback_data="coins_0"
+            )
+        ],
+
+        [
+            InlineKeyboardButton(
+                "⏱ Changer durée",
+                callback_data="durations"
+            )
+        ],
+
+        [
+            InlineKeyboardButton(
+                "🔄 Actualiser",
+                callback_data="refresh"
+            )
+        ]
+
+    ])
+
+
 # ==========================================
-# AFFICHAGE
+# AFFICHAGE PRINCIPAL
 # ==========================================
 
 async def show_home(message, context):
 
     await message.edit_text(
-        "CHATGPT TRADE BOT\n\nChoisis ton actif et ta durée.",
+        "CHATGPT TRADE BOT\n\n"
+        "Choisis ton actif et ta durée.",
         reply_markup=main_keyboard()
     )
 
@@ -370,25 +471,35 @@ async def show_home(message, context):
 async def show_arrow(message, context):
 
     coin_id = context.user_data.get("coin_id")
+
     interval = context.user_data.get("interval")
 
     if not coin_id or not interval:
+
         await show_home(message, context)
+
         return
 
     coin = next(
-        (c for c in coin_cache if c["id"] == coin_id),
+        (
+            item
+            for item in coin_cache
+            if item["id"] == coin_id
+        ),
         None
     )
 
     if coin is None:
+
         await message.edit_text(
-            "Actif introuvable. Réinitialise le menu.",
+            "Actif introuvable. Relance /start.",
             reply_markup=main_keyboard()
         )
+
         return
 
     try:
+
         direction = await asyncio.to_thread(
             analyze_coin,
             coin,
@@ -396,29 +507,32 @@ async def show_arrow(message, context):
         )
 
         if direction == "UP":
+
             display = "⬆️"
+
         elif direction == "DOWN":
+
             display = "⬇️"
+
         else:
+
             display = "↔️"
 
         await message.edit_text(
             display,
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton(
-                        "🔄 Nouvelle analyse",
-                        callback_data="reset"
-                    )
-                ]
-            ])
+            reply_markup=arrow_keyboard()
         )
 
-    except Exception:
-        logging.exception("Erreur analyse")
+    except Exception as error:
+
+        logging.exception(
+            "Erreur pendant l'analyse"
+        )
 
         await message.edit_text(
-            "Données insuffisantes ou indisponibles.",
+            "Données indisponibles pour cet actif "
+            "ou cette durée.\n\n"
+            "Essaie une autre crypto ou une autre durée.",
             reply_markup=main_keyboard()
         )
 
@@ -427,56 +541,94 @@ async def show_arrow(message, context):
 # COMMANDES
 # ==========================================
 
-async def start(update, context):
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     context.user_data.clear()
 
-    await update.message.reply_text(
+    loading_message = await update.message.reply_text(
         "Chargement du catalogue crypto..."
     )
 
     try:
+
         await asyncio.to_thread(load_coins)
+
         await asyncio.to_thread(load_binance_symbols)
 
-    except Exception:
-        logging.exception("Chargement du catalogue impossible")
+        await loading_message.edit_text(
+            "CHATGPT TRADE BOT\n\n"
+            "Choisis ton actif et ta durée.",
+            reply_markup=main_keyboard()
+        )
 
-    await update.message.reply_text(
-        "CHATGPT TRADE BOT\n\nChoisis ton actif et ta durée.",
-        reply_markup=main_keyboard()
-    )
+    except Exception:
+
+        logging.exception(
+            "Erreur chargement catalogue"
+        )
+
+        await loading_message.edit_text(
+            "Impossible de charger les données.\n"
+            "Réessaie dans quelques instants."
+        )
 
 
 # ==========================================
 # CALLBACKS
 # ==========================================
 
-async def button_handler(update, context):
+async def button_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
 
     query = update.callback_query
+
     await query.answer()
 
     data = query.data
 
+    # Réinitialisation.
     if data == "reset":
 
         context.user_data.clear()
 
-        await show_home(query.message, context)
+        await show_home(
+            query.message,
+            context
+        )
+
         return
 
+    # Retour au menu.
     if data == "home":
 
-        await show_home(query.message, context)
+        await show_home(
+            query.message,
+            context
+        )
+
         return
 
+    # Actualisation.
+    if data == "refresh":
+
+        await show_arrow(
+            query.message,
+            context
+        )
+
+        return
+
+    # Pages du catalogue.
     if data.startswith("coins_"):
 
         if not coin_cache:
+
             await query.edit_message_text(
                 "Catalogue indisponible. Relance /start."
             )
+
             return
 
         page = int(data.split("_")[1])
@@ -485,31 +637,72 @@ async def button_handler(update, context):
             "Choisis une cryptomonnaie :",
             reply_markup=coin_keyboard(page)
         )
+
         return
 
+    # Choix de la durée.
     if data == "durations":
 
         await query.edit_message_text(
             "Choisis une durée :",
             reply_markup=duration_keyboard()
         )
+
         return
 
+    # Choix de la crypto.
     if data.startswith("coin_"):
 
         context.user_data["coin_id"] = data[5:]
 
-        await query.edit_message_text(
-            "Choisis maintenant la durée :",
-            reply_markup=duration_keyboard()
-        )
+        if context.user_data.get("interval"):
+
+            await show_arrow(
+                query.message,
+                context
+            )
+
+        else:
+
+            await query.edit_message_text(
+                "Crypto sélectionnée.\n\n"
+                "Choisis maintenant la durée :",
+                reply_markup=duration_keyboard()
+            )
+
         return
 
+    # Choix du temps.
     if data.startswith("time_"):
 
-        context.user_data["interval"] = data[5:]
+        interval = data[5:]
 
-        await show_arrow(query.message, context)
+        if interval not in DURATIONS:
+
+            await query.edit_message_text(
+                "Durée inconnue.",
+                reply_markup=main_keyboard()
+            )
+
+            return
+
+        context.user_data["interval"] = interval
+
+        if context.user_data.get("coin_id"):
+
+            await show_arrow(
+                query.message,
+                context
+            )
+
+        else:
+
+            await query.edit_message_text(
+                "Durée sélectionnée.\n\n"
+                "Choisis maintenant une cryptomonnaie :",
+                reply_markup=coin_keyboard(0)
+            )
+
         return
 
 
@@ -519,19 +712,32 @@ async def button_handler(update, context):
 
 def main():
 
-    app = Application.builder().token(TOKEN).build()
+    app = (
+        Application
+        .builder()
+        .token(TOKEN)
+        .build()
+    )
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("menu", start))
+    app.add_handler(
+        CommandHandler("start", start)
+    )
+
+    app.add_handler(
+        CommandHandler("menu", start)
+    )
 
     app.add_handler(
         CallbackQueryHandler(button_handler)
     )
 
-    logging.info("CHATGPT TRADE BOT démarré.")
+    logging.info(
+        "CHATGPT TRADE BOT démarré."
+    )
 
     app.run_polling()
 
 
 if __name__ == "__main__":
+
     main()
