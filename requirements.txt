@@ -1,6 +1,10 @@
 
-python-telegram-bot>=20,<23
-requests>=2.31.0
+python-telegram-bot
+requests
+pandas
+numpy
+scikit-learn
+
 
 
 
