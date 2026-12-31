@@ -6,18 +6,10 @@ import time
 import sqlite3
 import logging
 import asyncio
-from io import BytesIO
 
 import requests
 import numpy as np
 import pandas as pd
-import matplotlib
-
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
-from matplotlib.patches import Rectangle
 
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -33,9 +25,7 @@ from telegram import (
     Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    InputMediaPhoto,
 )
-from telegram.error import BadRequest
 
 from telegram.ext import (
     Application,
@@ -54,7 +44,6 @@ BINANCE_URL = "https://api.binance.com/api/v3/klines"
 DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
 
 LABEL_VERSION = 2
-CHART_REFRESH_SECONDS = 5
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -379,383 +368,6 @@ def get_candles(symbol, interval, limit=1000):
         )
 
     return df.reset_index(drop=True)
-
-
-# ============================================================
-# GRAPHIQUE EN DIRECT
-# ============================================================
-
-def get_live_chart_data(symbol):
-    response = requests.get(
-        BINANCE_URL,
-        params={
-            "symbol": symbol + "USDT",
-            "interval": "1m",
-            "limit": 100,
-        },
-        timeout=15,
-    )
-
-    response.raise_for_status()
-    raw = response.json()
-
-    if not isinstance(raw, list) or len(raw) < 10:
-        raise ValueError("Données du graphique indisponibles.")
-
-    columns = [
-        "open_time",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "close_time",
-        "quote_volume",
-        "trades",
-        "taker_buy_base",
-        "taker_buy_quote",
-        "ignore",
-    ]
-
-    df = pd.DataFrame(raw, columns=columns)
-
-    for column in [
-        "open_time",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "close_time",
-    ]:
-        df[column] = pd.to_numeric(
-            df[column],
-            errors="coerce",
-        )
-
-    df = df.dropna()
-
-    # On garde les bougies terminées.
-    now_ms = int(time.time() * 1000)
-
-    df = df[
-        df["close_time"] < now_ms
-    ].copy()
-
-    if df.empty:
-        raise ValueError("Aucune bougie clôturée disponible.")
-
-    df["date"] = pd.to_datetime(
-        df["open_time"],
-        unit="ms",
-    )
-
-    return df.reset_index(drop=True)
-
-
-def create_live_chart(symbol):
-    df = get_live_chart_data(symbol)
-
-    fig, (ax, volume_ax) = plt.subplots(
-        2,
-        1,
-        figsize=(12, 7),
-        gridspec_kw={
-            "height_ratios": [4, 1],
-        },
-        sharex=True,
-    )
-
-    fig.patch.set_facecolor("#111827")
-
-    for axis in [ax, volume_ax]:
-        axis.set_facecolor("#111827")
-        axis.tick_params(colors="white")
-        axis.grid(
-            True,
-            alpha=0.15,
-            color="white",
-        )
-
-        for spine in axis.spines.values():
-            spine.set_color("#374151")
-
-    # Bougies japonaises.
-    for index, candle in df.iterrows():
-        open_price = float(candle["open"])
-        close_price = float(candle["close"])
-        high_price = float(candle["high"])
-        low_price = float(candle["low"])
-
-        bullish = close_price >= open_price
-
-        color = "#22c55e" if bullish else "#ef4444"
-
-        ax.plot(
-            [index, index],
-            [low_price, high_price],
-            color=color,
-            linewidth=1,
-        )
-
-        body_bottom = min(open_price, close_price)
-        body_height = abs(close_price - open_price)
-
-        if body_height == 0:
-            body_height = max(
-                abs(open_price) * 0.00005,
-                0.00000001,
-            )
-
-        rectangle = Rectangle(
-            (index - 0.3, body_bottom),
-            0.6,
-            body_height,
-            facecolor=color,
-            edgecolor=color,
-            linewidth=0.7,
-        )
-
-        ax.add_patch(rectangle)
-
-        volume_ax.bar(
-            index,
-            float(candle["volume"]),
-            color=color,
-            width=0.65,
-        )
-
-    latest = float(df["close"].iloc[-1])
-    first = float(df["close"].iloc[0])
-
-    change = (
-        (latest / first) - 1
-    ) * 100
-
-    change_color = (
-        "#22c55e" if change >= 0 else "#ef4444"
-    )
-
-    ax.axhline(
-        latest,
-        color="#facc15",
-        linestyle="--",
-        linewidth=0.8,
-        alpha=0.8,
-    )
-
-    ax.set_title(
-        f"{symbol}/USDT  |  {latest:.8g} USDT",
-        color="white",
-        fontsize=15,
-        pad=15,
-    )
-
-    ax.text(
-        0.99,
-        0.94,
-        f"{change:+.2f} % sur le graphique",
-        transform=ax.transAxes,
-        ha="right",
-        color=change_color,
-        fontsize=10,
-    )
-
-    ax.set_ylabel(
-        "Prix",
-        color="white",
-    )
-
-    volume_ax.set_ylabel(
-        "Volume",
-        color="white",
-    )
-
-    volume_ax.set_xlabel(
-        "Heure",
-        color="white",
-    )
-
-    tick_positions = np.linspace(
-        0,
-        len(df) - 1,
-        min(8, len(df)),
-        dtype=int,
-    )
-
-    tick_labels = [
-        df["date"].iloc[position].strftime("%H:%M")
-        for position in tick_positions
-    ]
-
-    volume_ax.set_xticks(tick_positions)
-    volume_ax.set_xticklabels(
-        tick_labels,
-        rotation=25,
-        color="white",
-    )
-
-    ax.set_xlim(-1, len(df))
-    ax.set_ylabel("Prix USDT", color="white")
-
-    fig.tight_layout()
-
-    buffer = BytesIO()
-
-    fig.savefig(
-        buffer,
-        format="png",
-        dpi=110,
-        facecolor=fig.get_facecolor(),
-        bbox_inches="tight",
-    )
-
-    plt.close(fig)
-
-    buffer.seek(0)
-    buffer.name = f"{symbol}_graphique.png"
-
-    return buffer
-
-
-def chart_keyboard():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "🔄 Changer de crypto",
-                callback_data="chart_change",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "⏹ Arrêter le direct",
-                callback_data="chart_stop",
-            )
-        ],
-    ])
-
-
-async def stop_chart_task(chat_id, application):
-    tasks = application.bot_data.setdefault(
-        "chart_tasks",
-        {},
-    )
-
-    task = tasks.pop(chat_id, None)
-
-    if task and not task.done():
-        task.cancel()
-
-
-async def live_chart_loop(
-    application,
-    chat_id,
-    message_id,
-    symbol,
-):
-    while True:
-        await asyncio.sleep(CHART_REFRESH_SECONDS)
-
-        try:
-            buffer = await asyncio.to_thread(
-                create_live_chart,
-                symbol,
-            )
-
-            media = InputMediaPhoto(
-                media=buffer,
-                caption=(
-                    f"📊 {symbol}/USDT — Graphique en direct\n"
-                    f"Actualisation toutes les "
-                    f"{CHART_REFRESH_SECONDS} secondes"
-                ),
-            )
-
-            await application.bot.edit_message_media(
-                chat_id=chat_id,
-                message_id=message_id,
-                media=media,
-                reply_markup=chart_keyboard(),
-            )
-
-        except asyncio.CancelledError:
-            raise
-
-        except BadRequest as error:
-            if "message is not modified" in str(error).lower():
-                continue
-
-            logger.warning(
-                "Modification du graphique impossible : %s",
-                error,
-            )
-
-            if "message to edit not found" in str(error).lower():
-                break
-
-        except Exception:
-            logger.exception(
-                "Erreur d'actualisation du graphique %s",
-                symbol,
-            )
-
-
-async def start_live_chart(
-    update,
-    context,
-    symbol,
-):
-    query = update.callback_query
-    chat_id = query.message.chat_id
-
-    await stop_chart_task(
-        chat_id,
-        context.application,
-    )
-
-    await query.answer(
-        "Chargement du graphique..."
-    )
-
-    try:
-        buffer = await asyncio.to_thread(
-            create_live_chart,
-            symbol,
-        )
-
-        message = await query.message.reply_photo(
-            photo=buffer,
-            caption=(
-                f"📊 {symbol}/USDT — Graphique en direct\n"
-                f"Actualisation toutes les "
-                f"{CHART_REFRESH_SECONDS} secondes"
-            ),
-            reply_markup=chart_keyboard(),
-        )
-
-        task = context.application.create_task(
-            live_chart_loop(
-                context.application,
-                chat_id,
-                message.message_id,
-                symbol,
-            )
-        )
-
-        context.application.bot_data.setdefault(
-            "chart_tasks",
-            {},
-        )[chat_id] = task
-
-    except Exception:
-        logger.exception(
-            "Impossible de créer le graphique."
-        )
-
-        await query.message.reply_text(
-            "Impossible de charger ce graphique pour le moment.",
-            reply_markup=main_keyboard(),
-        )
 
 
 # ============================================================
@@ -1407,12 +1019,6 @@ def main_keyboard():
         ],
         [
             InlineKeyboardButton(
-                "📊 Graphique en direct",
-                callback_data="chart_menu",
-            )
-        ],
-        [
-            InlineKeyboardButton(
                 "Statistiques",
                 callback_data="stats",
             ),
@@ -1424,19 +1030,14 @@ def main_keyboard():
     ])
 
 
-def crypto_keyboard(mode="prediction"):
+def crypto_keyboard():
     buttons = []
-
-    prefix = (
-        "coin:" if mode == "prediction"
-        else "chart_coin:"
-    )
 
     for i in range(0, len(CRYPTO), 2):
         row = [
             InlineKeyboardButton(
                 CRYPTO[i],
-                callback_data=f"{prefix}{CRYPTO[i]}",
+                callback_data=f"coin:{CRYPTO[i]}",
             )
         ]
 
@@ -1444,7 +1045,7 @@ def crypto_keyboard(mode="prediction"):
             row.append(
                 InlineKeyboardButton(
                     CRYPTO[i + 1],
-                    callback_data=f"{prefix}{CRYPTO[i + 1]}",
+                    callback_data=f"coin:{CRYPTO[i + 1]}",
                 )
             )
 
@@ -1643,88 +1244,17 @@ async def callbacks(update, context):
 
         await query.edit_message_text(
             "Choisis une cryptomonnaie pour l'analyse IA :",
-            reply_markup=crypto_keyboard("prediction"),
+            reply_markup=crypto_keyboard(),
         )
         return
 
-    # Menu de sélection du graphique.
-    if data == "chart_menu":
-        await query.answer()
-
-        await query.edit_message_text(
-            "📊 Choisis la crypto dont tu veux voir "
-            "le graphique en direct :",
-            reply_markup=crypto_keyboard("chart"),
-        )
-        return
-
-    # Sélection d'une crypto pour le graphique.
-    if data.startswith("chart_coin:"):
-        symbol = data.split(":", 1)[1]
-
-        if symbol not in CRYPTO:
-            await query.answer("Crypto invalide.")
-            return
-
-        await start_live_chart(
-            update,
-            context,
-            symbol,
-        )
-        return
-
-    # Changer de crypto depuis le graphique.
-    if data == "chart_change":
-        chat_id = query.message.chat_id
-
-        await stop_chart_task(
-            chat_id,
-            context.application,
-        )
-
-        await query.answer()
-
-        await query.edit_message_caption(
-            caption="📊 Choisis une autre cryptomonnaie :",
-            reply_markup=crypto_keyboard("chart"),
-        )
-        return
-
-    # Arrêter l'actualisation.
-    if data == "chart_stop":
-        chat_id = query.message.chat_id
-
-        await stop_chart_task(
-            chat_id,
-            context.application,
-        )
-
-        await query.answer("Actualisation arrêtée.")
-
-        await query.edit_message_caption(
-            caption="⏹ Graphique arrêté.",
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton(
-                        "📊 Choisir une autre crypto",
-                        callback_data="chart_change",
-                    )
-                ],
-                [
-                    InlineKeyboardButton(
-                        "Menu principal",
-                        callback_data="menu",
-                    )
-                ],
-            ]),
-        )
-        return
-
+    # Statistiques.
     if data == "stats":
         await query.answer()
         await show_stats(update, context)
         return
 
+    # Réinitialisation.
     if data == "reset":
         await query.answer()
         await reset_memory(update, context)
@@ -1769,6 +1299,9 @@ async def callbacks(update, context):
             symbol,
             duration,
         )
+        return
+
+    await query.answer("Commande inconnue.")
 
 
 # ============================================================
@@ -1803,8 +1336,6 @@ async def help_command(update, context):
 # ============================================================
 
 async def post_init(application):
-    application.bot_data["chart_tasks"] = {}
-
     application.bot_data["verification_task"] = (
         application.create_task(
             verification_loop(application)
@@ -1822,20 +1353,6 @@ async def post_shutdown(application):
 
         try:
             await verification_task
-        except asyncio.CancelledError:
-            pass
-
-    chart_tasks = application.bot_data.get(
-        "chart_tasks",
-        {},
-    )
-
-    for task in list(chart_tasks.values()):
-        task.cancel()
-
-    for task in list(chart_tasks.values()):
-        try:
-            await task
         except asyncio.CancelledError:
             pass
 
