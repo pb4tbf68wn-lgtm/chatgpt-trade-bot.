@@ -42,7 +42,7 @@ TOKEN = os.getenv("TOKEN")
 BINANCE_URL = "https://api.binance.com/api/v3/klines"
 DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
 
-LABEL_VERSION = 9
+LABEL_VERSION = 10
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -71,18 +71,17 @@ DURATIONS = {
     "7 jours": ("1h", 168),
 }
 
-# Seuils un peu plus souples pour éviter les crashes
 MIN_MOVE = {
-    "1m": 0.12,
-    "5m": 0.20,
-    "15m": 0.30,
-    "30m": 0.40,
-    "1h": 0.55,
-    "2h": 0.75,
-    "4h": 1.00,
-    "12h": 1.50,
-    "24h": 2.00,
-    "7 jours": 4.00,
+    "1m": 0.15,
+    "5m": 0.25,
+    "15m": 0.35,
+    "30m": 0.50,
+    "1h": 0.65,
+    "2h": 0.85,
+    "4h": 1.15,
+    "12h": 1.70,
+    "24h": 2.30,
+    "7 jours": 4.50,
 }
 
 INTERVAL_MS = {
@@ -111,6 +110,7 @@ FEATURE_COLUMNS = [
     "higher_highs", "lower_lows",
     "price_position_range",
     "regime_score", "trend_strength",
+    "rsi_htf", "slope_htf",
 ]
 
 
@@ -275,6 +275,21 @@ def get_candles(symbol, interval, limit=1000):
     return df.reset_index(drop=True)
 
 
+def get_higher_timeframe(interval):
+    mapping = {
+        "1m": "15m",
+        "5m": "1h",
+        "15m": "1h",
+        "30m": "4h",
+        "1h": "4h",
+        "2h": "4h",
+        "4h": "1d",
+        "12h": "1d",
+        "1d": "1d",
+    }
+    return mapping.get(interval, "1h")
+
+
 # ============================================================
 # INDICATEURS
 # ============================================================
@@ -298,7 +313,7 @@ def linear_slope(series, window):
     return slope / series.iloc[-1]
 
 
-def build_features(df):
+def build_features(df, htf_df=None):
     data = df.copy()
     close = data["close"]
     high = data["high"]
@@ -380,6 +395,15 @@ def build_features(df):
     )
     data["trend_strength"] = (ema20 - ema50) / close
 
+    # Multi-timeframe simple
+    if htf_df is not None and len(htf_df) > 50:
+        htf_close = htf_df["close"]
+        data["rsi_htf"] = calculate_rsi(htf_close).iloc[-1]
+        data["slope_htf"] = linear_slope(htf_close, min(20, len(htf_close)-1))
+    else:
+        data["rsi_htf"] = data["rsi"]
+        data["slope_htf"] = data["slope_20"]
+
     data = data.replace([np.inf, -np.inf], np.nan)
     return data
 
@@ -388,8 +412,8 @@ def build_features(df):
 # DATASET
 # ============================================================
 
-def build_dataset(df, horizon, duration):
-    features = build_features(df)
+def build_dataset(df, horizon, duration, htf_df=None):
+    features = build_features(df, htf_df)
     close = features["close"]
 
     features["future_close"] = close.shift(-horizon)
@@ -427,26 +451,26 @@ def create_models():
             ),
         ),
         "random_forest": RandomForestClassifier(
-            n_estimators=400,
-            max_depth=12,
+            n_estimators=500,
+            max_depth=14,
             min_samples_leaf=3,
             class_weight="balanced",
             random_state=42,
             n_jobs=-1,
         ),
         "extra_trees": ExtraTreesClassifier(
-            n_estimators=400,
-            max_depth=12,
+            n_estimators=500,
+            max_depth=14,
             min_samples_leaf=3,
             class_weight="balanced",
             random_state=42,
             n_jobs=-1,
         ),
         "gradient_boosting": HistGradientBoostingClassifier(
-            max_iter=250,
-            learning_rate=0.04,
-            max_leaf_nodes=25,
-            l2_regularization=0.3,
+            max_iter=300,
+            learning_rate=0.03,
+            max_leaf_nodes=30,
+            l2_regularization=0.2,
             random_state=42,
         ),
     }
@@ -481,16 +505,23 @@ def train_and_predict(symbol, duration):
     interval, horizon = DURATIONS[duration]
     df = get_candles(symbol, interval)
 
-    X, y, _ = build_dataset(df, horizon, duration)
+    # Higher timeframe pour contexte
+    htf_interval = get_higher_timeframe(interval)
+    try:
+        htf_df = get_candles(symbol, htf_interval, limit=300)
+    except Exception:
+        htf_df = None
 
-    if len(X) < 80:
+    X, y, _ = build_dataset(df, horizon, duration, htf_df)
+
+    if len(X) < 70:
         raise ValueError(f"Pas assez de données après filtrage ({len(X)}).")
     if y.nunique() < 2:
         raise ValueError("Pas assez de mouvements significatifs dans les deux sens.")
 
     split = int(len(X) * 0.75)
-    train_end = max(split - max(horizon, 5), int(len(X) * 0.45))
-    if train_end < 40 or len(X) - split < 8:
+    train_end = max(split - max(horizon, 5), int(len(X) * 0.4))
+    if train_end < 35 or len(X) - split < 6:
         raise ValueError("Pas assez de données pour valider le modèle.")
 
     X_train, y_train = X.iloc[:train_end], y.iloc[:train_end]
@@ -537,7 +568,7 @@ def train_and_predict(symbol, duration):
     if y_final.nunique() < 2:
         raise ValueError("Pas assez de classes pour la prédiction.")
 
-    latest = build_features(df).dropna(subset=FEATURE_COLUMNS).iloc[-1]
+    latest = build_features(df, htf_df).dropna(subset=FEATURE_COLUMNS).iloc[-1]
     current_X = pd.DataFrame([latest[FEATURE_COLUMNS].to_dict()], columns=FEATURE_COLUMNS).astype(float)
 
     current_preds = []
@@ -681,7 +712,7 @@ def get_statistics():
 
 
 # ============================================================
-# INTERFACE TELEGRAM
+# INTERFACE TELEGRAM (inchangée)
 # ============================================================
 
 def main_keyboard():
@@ -767,7 +798,9 @@ async def show_prediction(update, context, symbol, duration):
     try:
         result = await asyncio.to_thread(train_and_predict, symbol, duration)
         probability = result["probability"]
+        agreement = result["agreement"]
 
+        # Décision finale (toujours une flèche)
         arrow = "⬆️" if probability >= 0.5 else "⬇️"
 
         save_prediction(
@@ -783,7 +816,7 @@ async def show_prediction(update, context, symbol, duration):
 
         logger.info(
             "%s %s | proba %.4f | accord %.2f",
-            symbol, duration, probability, result["agreement"],
+            symbol, duration, probability, agreement,
         )
 
     except Exception as e:
