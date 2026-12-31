@@ -527,7 +527,6 @@ def predict_market(symbol, duration):
 
     return {
         "arrow": arrow,
-        "trend": trend,
         "probability": probability * 100,
         "agreement": agreement,
         "accuracy": accuracy * 100,
@@ -539,7 +538,7 @@ def predict_market(symbol, duration):
 
 
 # ==================================================
-# VERIFICATION AND MEMORY
+# PERSISTENT VERIFICATION
 # ==================================================
 
 def verify_pending_observations():
@@ -717,7 +716,7 @@ def panel_keyboard():
 
 
 # ==================================================
-# DISPLAY
+# TELEGRAM DISPLAY
 # ==================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -733,9 +732,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def show_prediction(update, context, symbol, duration):
     query = update.callback_query
 
-    await query.edit_message_text(
-        "🧠 Analyse en cours..."
-    )
+    await query.edit_message_text("🧠 Analyse en cours...")
 
     try:
         result = await asyncio.to_thread(
@@ -751,33 +748,17 @@ async def show_prediction(update, context, symbol, duration):
         else:
             arrow = "↔️"
 
-        text = (
-            f"{arrow}\n\n"
-            f"📊 {symbol}/USDT\n"
-            f"⏱️ {result['label']}\n\n"
-            f"{result['trend']}\n\n"
-            f"Probabilité estimée : "
-            f"{result['probability']:.1f}%\n"
-            f"Accord entre modèles : "
-            f"{result['agreement']:.1f}%\n\n"
-            f"Validation historique : "
-            f"{result['accuracy']:.1f}%\n"
-            f"Score Brier : {result['brier']:.3f}\n"
-            f"Échantillon : {result['sample_size']}\n\n"
-            "🧠 Analyse expérimentale"
-        )
-
+        # Message contenant uniquement la flèche.
         await query.message.reply_text(
-            text,
+            arrow,
             reply_markup=panel_keyboard(),
         )
 
-    except Exception as error:
+    except Exception:
         logger.exception("Erreur analyse")
 
         await query.message.reply_text(
-            "⚠️ Analyse indisponible.\n\n"
-            f"Détail : {str(error)[:250]}",
+            "⚠️ Analyse indisponible.",
             reply_markup=panel_keyboard(),
         )
 
@@ -936,21 +917,10 @@ def main():
         .build()
     )
 
-    application.add_handler(
-        CommandHandler("start", start)
-    )
-
-    application.add_handler(
-        CommandHandler("stats", stats_command)
-    )
-
-    application.add_handler(
-        CommandHandler("help", help_command)
-    )
-
-    application.add_handler(
-        CallbackQueryHandler(callback_handler)
-    )
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("stats", stats_command))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CallbackQueryHandler(callback_handler))
 
     logger.info("Bot démarré.")
 
