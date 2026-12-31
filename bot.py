@@ -38,7 +38,6 @@ from telegram.ext import (
 TOKEN = os.getenv("TOKEN")
 
 BINANCE_URL = "https://api.binance.com/api/v3/klines"
-BINANCE_TICKER_URL = "https://api.binance.com/api/v3/ticker/24hr"
 
 DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
 
@@ -56,6 +55,7 @@ CRYPTO = [
     "TON", "SUI", "HBAR", "ETC", "NEAR",
 ]
 
+# Durée choisie : intervalle Binance utilisé + nombre de bougies
 DURATIONS = {
     "1m": ("1m", 1),
     "5m": ("5m", 1),
@@ -293,6 +293,7 @@ def get_candles(symbol, interval, limit=1000):
 
     df = df.dropna().reset_index(drop=True)
 
+    # On retire la bougie qui n'est pas encore terminée.
     now_ms = int(time.time() * 1000)
     df = df[df["close_time"] < now_ms].copy()
 
@@ -335,12 +336,14 @@ def build_features(df):
     low = data["low"]
     volume = data["volume"]
 
+    # Rendements
     data["return_1"] = close.pct_change(1)
     data["return_3"] = close.pct_change(3)
     data["return_5"] = close.pct_change(5)
     data["return_12"] = close.pct_change(12)
     data["return_24"] = close.pct_change(24)
 
+    # Moyennes mobiles exponentielles
     for period in [9, 20, 50, 100]:
         ema = close.ewm(
             span=period,
@@ -349,8 +352,10 @@ def build_features(df):
 
         data[f"ema_gap_{period}"] = close / ema - 1
 
+    # RSI
     data["rsi"] = calculate_rsi(close)
 
+    # MACD
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
 
@@ -361,6 +366,7 @@ def build_features(df):
     data["macd_signal"] = macd_signal / close
     data["macd_hist"] = (macd - macd_signal) / close
 
+    # Bandes de Bollinger
     middle = close.rolling(20).mean()
     std = close.rolling(20).std()
 
@@ -372,6 +378,7 @@ def build_features(df):
     data["bb_position"] = (close - lower) / width
     data["bb_width"] = width / middle
 
+    # ATR
     previous_close = close.shift(1)
 
     true_range = pd.concat([
@@ -384,17 +391,20 @@ def build_features(df):
 
     data["atr_ratio"] = atr / close
 
+    # Volatilité
     returns = close.pct_change()
 
     data["volatility_10"] = returns.rolling(10).std()
     data["volatility_20"] = returns.rolling(20).std()
 
+    # Volume relatif
     average_volume = volume.rolling(20).mean()
 
     data["volume_ratio"] = (
         volume / average_volume.replace(0, np.nan)
     )
 
+    # Momentum
     data["momentum_10"] = close / close.shift(10) - 1
     data["momentum_20"] = close / close.shift(20) - 1
     data["momentum_50"] = close / close.shift(50) - 1
@@ -498,7 +508,11 @@ def train_and_predict(symbol, duration):
     if len(X) < 250:
         raise ValueError("Historique insuffisant pour entraîner les modèles.")
 
+    # Séparation chronologique.
     split = int(len(X) * 0.80)
+
+    # On retire les observations proches de la frontière
+    # pour limiter la contamination entre train et test.
     train_end = split - horizon
 
     if train_end < 150 or len(X) - split < 30:
@@ -513,7 +527,6 @@ def train_and_predict(symbol, duration):
     models = create_models()
 
     test_predictions = []
-    model_test_scores = {}
 
     for name, model in models.items():
         model.fit(X_train, y_train)
@@ -521,12 +534,7 @@ def train_and_predict(symbol, duration):
         probabilities = model.predict_proba(X_test)[:, 1]
         test_predictions.append(probabilities)
 
-        model_classes = (probabilities >= 0.5).astype(int)
-
-        model_test_scores[name] = float(
-            accuracy_score(y_test, model_classes)
-        )
-
+    # Validation de l'ensemble des modèles.
     ensemble_test = np.mean(
         np.array(test_predictions),
         axis=0,
@@ -549,9 +557,11 @@ def train_and_predict(symbol, duration):
         len(y_test),
     )
 
+    # Réentraînement avec les données historiques disponibles.
     X_final = X.copy()
     y_final = y.copy()
 
+    # Ajout des exemples réellement vérifiés en mémoire.
     memory = get_verified_examples(symbol, duration)
 
     if memory:
@@ -574,6 +584,8 @@ def train_and_predict(symbol, duration):
             ignore_index=True,
         )
 
+    # On garde une fenêtre raisonnable pour limiter
+    # l'influence excessive des observations très anciennes.
     if len(X_final) > 5000:
         X_final = X_final.iloc[-5000:]
         y_final = y_final.iloc[-5000:]
@@ -589,23 +601,22 @@ def train_and_predict(symbol, duration):
         columns=FEATURE_COLUMNS,
     ).astype(float)
 
-    current_predictions = {}
+    current_predictions = []
 
-    for name, model in models.items():
+    for model in models.values():
         model.fit(X_final, y_final)
 
         probability = model.predict_proba(
             current_X
         )[0, 1]
 
-        current_predictions[name] = float(probability)
+        current_predictions.append(float(probability))
 
-    probability = float(
-        np.mean(list(current_predictions.values()))
-    )
+    probability = float(np.mean(current_predictions))
 
+    # Accord entre les modèles.
     votes_up = sum(
-        p >= 0.5 for p in current_predictions.values()
+        p >= 0.5 for p in current_predictions
     )
 
     agreement = max(
@@ -613,6 +624,7 @@ def train_and_predict(symbol, duration):
         len(current_predictions) - votes_up,
     ) / len(current_predictions)
 
+    # Mesure indicative, pas une garantie.
     regime = calculate_market_regime(df)
 
     entry_price = float(df["close"].iloc[-1])
@@ -637,8 +649,6 @@ def train_and_predict(symbol, duration):
         "due_open": int(due_open),
         "features": current_features,
         "sample_size": len(X_test),
-        "model_predictions": current_predictions,
-        "model_test_scores": model_test_scores,
     }
 
 
@@ -742,7 +752,7 @@ async def verification_loop(application):
 
 
 # ============================================================
-# CLAVIERS TELEGRAM
+# INTERFACE TELEGRAM
 # ============================================================
 
 def crypto_keyboard():
@@ -777,8 +787,6 @@ def crypto_keyboard():
         ),
     ])
 
-    buttons.extend(feature_button_rows())
-
     return InlineKeyboardMarkup(buttons)
 
 
@@ -803,43 +811,8 @@ def duration_keyboard(symbol):
     return InlineKeyboardMarkup(buttons)
 
 
-def feature_button_rows():
-    return [
-        [
-            InlineKeyboardButton(
-                "Performances IA",
-                callback_data="feature:performance",
-            ),
-            InlineKeyboardButton(
-                "Entraîner l'IA",
-                callback_data="feature:train",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                "Historique",
-                callback_data="feature:history",
-            ),
-            InlineKeyboardButton(
-                "Marché en direct",
-                callback_data="feature:market",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                "Comparer les IA",
-                callback_data="feature:compare",
-            ),
-            InlineKeyboardButton(
-                "Paramètres",
-                callback_data="feature:settings",
-            ),
-        ],
-    ]
-
-
 def panel_keyboard():
-    buttons = [
+    return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
                 "Nouvelle analyse",
@@ -856,375 +829,8 @@ def panel_keyboard():
                 callback_data="reset",
             ),
         ],
-    ]
-
-    buttons.extend(feature_button_rows())
-
-    return InlineKeyboardMarkup(buttons)
-
-
-def feature_coin_keyboard(action):
-    buttons = []
-
-    for i in range(0, len(CRYPTO), 2):
-        row = [
-            InlineKeyboardButton(
-                CRYPTO[i],
-                callback_data=f"featurecoin:{action}:{CRYPTO[i]}",
-            )
-        ]
-
-        if i + 1 < len(CRYPTO):
-            row.append(
-                InlineKeyboardButton(
-                    CRYPTO[i + 1],
-                    callback_data=f"featurecoin:{action}:{CRYPTO[i + 1]}",
-                )
-            )
-
-        buttons.append(row)
-
-    buttons.append([
-        InlineKeyboardButton(
-            "Retour",
-            callback_data="menu",
-        )
     ])
 
-    return InlineKeyboardMarkup(buttons)
-
-
-def feature_duration_keyboard(action, symbol):
-    buttons = []
-
-    for duration in DURATIONS:
-        buttons.append([
-            InlineKeyboardButton(
-                duration,
-                callback_data=f"featuredur:{action}:{symbol}:{duration}",
-            )
-        ])
-
-    buttons.append([
-        InlineKeyboardButton(
-            "Retour",
-            callback_data=f"feature:{action}",
-        )
-    ])
-
-    return InlineKeyboardMarkup(buttons)
-
-
-# ============================================================
-# FONCTIONS DES SIX BOUTONS
-# ============================================================
-
-async def show_performance(query):
-    with db_connection() as db:
-        history = db.execute("""
-            SELECT symbol, duration, accuracy, brier,
-                   sample_size, created_at
-            FROM model_history
-            ORDER BY created_at DESC
-            LIMIT 10
-        """).fetchall()
-
-        total = db.execute("""
-            SELECT COUNT(*) AS n
-            FROM predictions
-            WHERE status = 'verified'
-        """).fetchone()["n"]
-
-        correct = db.execute("""
-            SELECT COUNT(*) AS n
-            FROM predictions
-            WHERE status = 'verified'
-            AND (
-                (probability >= 0.5 AND actual_direction = 1)
-                OR
-                (probability < 0.5 AND actual_direction = 0)
-            )
-        """).fetchone()["n"]
-
-    rate = correct / total * 100 if total else 0
-
-    message = (
-        "PERFORMANCES IA\n\n"
-        f"Prédictions vérifiées : {total}\n"
-        f"Résultats concordants : {correct}\n"
-        f"Taux de concordance : {rate:.1f} %\n\n"
-        "DERNIÈRES VALIDATIONS DES MODÈLES\n"
-    )
-
-    if not history:
-        message += "\nAucune validation enregistrée pour le moment."
-    else:
-        for item in history:
-            date = datetime.fromtimestamp(
-                item["created_at"]
-            ).strftime("%d/%m %H:%M")
-
-            message += (
-                f"\n{item['symbol']} · {item['duration']}\n"
-                f"Précision test : {item['accuracy'] * 100:.1f} %\n"
-                f"Brier : {item['brier']:.4f}\n"
-                f"Échantillon : {item['sample_size']}\n"
-                f"Date : {date}\n"
-            )
-
-    message += (
-        "\nLes résultats historiques ne garantissent "
-        "pas les performances futures."
-    )
-
-    await query.edit_message_text(
-        message,
-        reply_markup=panel_keyboard(),
-    )
-
-
-async def show_history(query):
-    with db_connection() as db:
-        rows = db.execute("""
-            SELECT symbol, duration, probability,
-                   status, actual_direction,
-                   entry_price, actual_price, created_at
-            FROM predictions
-            ORDER BY id DESC
-            LIMIT 15
-        """).fetchall()
-
-    if not rows:
-        message = "HISTORIQUE\n\nAucune prédiction enregistrée."
-    else:
-        message = "HISTORIQUE DES PRÉDICTIONS\n"
-
-        for row in rows:
-            date = datetime.fromtimestamp(
-                row["created_at"]
-            ).strftime("%d/%m %H:%M")
-
-            direction = (
-                "⬆️" if row["probability"] > 0.5
-                else "⬇️" if row["probability"] < 0.5
-                else "↔️"
-            )
-
-            if row["status"] == "verified":
-                result = (
-                    "Concordante"
-                    if (
-                        (row["probability"] >= 0.5
-                         and row["actual_direction"] == 1)
-                        or
-                        (row["probability"] < 0.5
-                         and row["actual_direction"] == 0)
-                    )
-                    else "Non concordante"
-                )
-            else:
-                result = "En attente"
-
-            message += (
-                f"\n{date} | {row['symbol']} | {row['duration']}\n"
-                f"{direction} Estimation : "
-                f"{row['probability'] * 100:.1f} %\n"
-                f"Résultat : {result}\n"
-            )
-
-    await query.edit_message_text(
-        message,
-        reply_markup=panel_keyboard(),
-    )
-
-
-async def show_live_market(query):
-    try:
-        response = await asyncio.to_thread(
-            requests.get,
-            BINANCE_TICKER_URL,
-            timeout=20,
-        )
-
-        response.raise_for_status()
-        tickers = response.json()
-
-        allowed = {
-            symbol + "USDT": symbol
-            for symbol in CRYPTO
-        }
-
-        selected = []
-
-        for ticker in tickers:
-            symbol = ticker.get("symbol")
-
-            if symbol not in allowed:
-                continue
-
-            change = float(ticker.get("priceChangePercent", 0))
-            price = float(ticker.get("lastPrice", 0))
-
-            selected.append((
-                allowed[symbol],
-                change,
-                price,
-            ))
-
-        selected.sort(
-            key=lambda item: abs(item[1]),
-            reverse=True,
-        )
-
-        message = "MARCHÉ EN DIRECT\n\n"
-
-        for symbol, change, price in selected[:15]:
-            sign = "+" if change >= 0 else ""
-
-            message += (
-                f"{symbol} : {price:.8g} USDT\n"
-                f"Variation 24h : {sign}{change:.2f} %\n\n"
-            )
-
-        message += (
-            "Données indicatives issues du marché au comptant. "
-            "Cette vue sert uniquement à observer le marché."
-        )
-
-    except Exception:
-        logger.exception("Erreur marché en direct")
-        message = "Impossible de récupérer les données du marché."
-
-    await query.edit_message_text(
-        message,
-        reply_markup=panel_keyboard(),
-    )
-
-
-async def show_settings(query):
-    message = (
-        "PARAMÈTRES\n\n"
-        "Configuration actuelle du bot :\n\n"
-        "• Source des données : Binance\n"
-        "• Marché observé : paires USDT\n"
-        "• Modèles : 4 modèles d'apprentissage\n"
-        "• Mémoire : SQLite persistante\n"
-        "• Vérification : automatique toutes les 60 secondes\n"
-        "• Historique : conservé dans la base locale\n\n"
-        "Les durées et cryptomonnaies sont sélectionnées "
-        "au moment de chaque analyse.\n\n"
-        "Cette section affiche la configuration actuelle. "
-        "Elle ne modifie pas les paramètres."
-    )
-
-    await query.edit_message_text(
-        message,
-        reply_markup=panel_keyboard(),
-    )
-
-
-async def run_training(query, symbol, duration):
-    await query.edit_message_text(
-        f"Entraînement en cours : {symbol} · {duration}\n\n"
-        "Les modèles analysent les données historiques..."
-    )
-
-    try:
-        result = await asyncio.to_thread(
-            train_and_predict,
-            symbol,
-            duration,
-        )
-
-        message = (
-            "ENTRAÎNEMENT TERMINÉ\n\n"
-            f"Cryptomonnaie : {symbol}\n"
-            f"Durée : {duration}\n"
-            f"Échantillon de validation : {result['sample_size']}\n"
-            f"Précision de l'ensemble : "
-            f"{result['accuracy'] * 100:.1f} %\n"
-            f"Score Brier : {result['brier']:.4f}\n"
-            f"Accord des modèles : "
-            f"{result['agreement'] * 100:.1f} %\n\n"
-            "La validation a été enregistrée dans la mémoire."
-        )
-
-    except Exception as error:
-        logger.exception("Erreur entraînement")
-        message = (
-            "L'entraînement n'a pas pu être terminé.\n"
-            f"Erreur : {str(error)[:250]}"
-        )
-
-    await query.edit_message_text(
-        message,
-        reply_markup=panel_keyboard(),
-    )
-
-
-async def run_comparison(query, symbol, duration):
-    await query.edit_message_text(
-        f"Comparaison en cours : {symbol} · {duration}\n\n"
-        "Les quatre modèles sont en cours d'analyse..."
-    )
-
-    try:
-        result = await asyncio.to_thread(
-            train_and_predict,
-            symbol,
-            duration,
-        )
-
-        names = {
-            "logistic": "Régression logistique",
-            "random_forest": "Random Forest",
-            "extra_trees": "Extra Trees",
-            "gradient_boosting": "Gradient Boosting",
-        }
-
-        message = (
-            f"COMPARAISON DES IA\n\n"
-            f"Marché : {symbol}\n"
-            f"Durée : {duration}\n\n"
-            "ESTIMATIONS DES MODÈLES\n"
-        )
-
-        for key, probability in result["model_predictions"].items():
-            arrow = "⬆️" if probability >= 0.5 else "⬇️"
-
-            message += (
-                f"\n{names[key]}\n"
-                f"{arrow} {probability * 100:.1f} %\n"
-                f"Précision test : "
-                f"{result['model_test_scores'][key] * 100:.1f} %\n"
-            )
-
-        message += (
-            f"\nENSEMBLE DES MODÈLES\n"
-            f"Estimation moyenne : "
-            f"{result['probability'] * 100:.1f} %\n"
-            f"Accord : {result['agreement'] * 100:.1f} %\n\n"
-            "Comparaison expérimentale uniquement : "
-            "les scores passés ne prédisent pas avec certitude "
-            "les résultats futurs."
-        )
-
-    except Exception as error:
-        logger.exception("Erreur comparaison")
-        message = (
-            "Impossible de comparer les modèles pour le moment.\n"
-            f"Erreur : {str(error)[:250]}"
-        )
-
-    await query.edit_message_text(
-        message,
-        reply_markup=panel_keyboard(),
-    )
-
-
-# ============================================================
-# INTERFACE PRINCIPALE
-# ============================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
@@ -1326,6 +932,7 @@ async def show_prediction(
             due_open=result["due_open"],
         )
 
+        # Message de résultat : flèche seule.
         await query.message.reply_text(
             arrow,
             reply_markup=panel_keyboard(),
@@ -1340,7 +947,7 @@ async def show_prediction(
             result["accuracy"],
         )
 
-    except Exception:
+    except Exception as error:
         logger.exception("Erreur de prédiction")
 
         await query.message.reply_text(
@@ -1349,10 +956,6 @@ async def show_prediction(
             reply_markup=panel_keyboard(),
         )
 
-
-# ============================================================
-# CALLBACKS
-# ============================================================
 
 async def callbacks(
     update: Update,
@@ -1380,93 +983,10 @@ async def callbacks(
         await reset_memory(update, context)
         return
 
-    if data.startswith("feature:"):
-        await query.answer()
-
-        feature = data.split(":", 1)[1]
-
-        if feature == "performance":
-            await show_performance(query)
-
-        elif feature == "history":
-            await show_history(query)
-
-        elif feature == "market":
-            await show_live_market(query)
-
-        elif feature == "settings":
-            await show_settings(query)
-
-        elif feature in ("train", "compare"):
-            title = (
-                "Choisis une cryptomonnaie à entraîner :"
-                if feature == "train"
-                else "Choisis une cryptomonnaie à comparer :"
-            )
-
-            await query.edit_message_text(
-                title,
-                reply_markup=feature_coin_keyboard(feature),
-            )
-
-        return
-
-    if data.startswith("featurecoin:"):
-        await query.answer()
-
-        parts = data.split(":")
-
-        if len(parts) != 3:
-            return
-
-        action = parts[1]
-        symbol = parts[2]
-
-        if action not in ("train", "compare") or symbol not in CRYPTO:
-            await query.answer("Choix invalide.")
-            return
-
-        await query.edit_message_text(
-            f"{symbol} : choisis une durée.",
-            reply_markup=feature_duration_keyboard(action, symbol),
-        )
-        return
-
-    if data.startswith("featuredur:"):
-        await query.answer()
-
-        parts = data.split(":", 3)
-
-        if len(parts) != 4:
-            return
-
-        action = parts[1]
-        symbol = parts[2]
-        duration = parts[3]
-
-        if (
-            action not in ("train", "compare")
-            or symbol not in CRYPTO
-            or duration not in DURATIONS
-        ):
-            await query.answer("Choix invalide.")
-            return
-
-        if action == "train":
-            await run_training(query, symbol, duration)
-        else:
-            await run_comparison(query, symbol, duration)
-
-        return
-
     if data.startswith("coin:"):
         await query.answer()
 
         symbol = data.split(":", 1)[1]
-
-        if symbol not in CRYPTO:
-            await query.answer("Cryptomonnaie invalide.")
-            return
 
         await query.edit_message_text(
             f"{symbol} : choisis une durée.",
@@ -1475,7 +995,7 @@ async def callbacks(
         return
 
     if data.startswith("dur:"):
-        parts = data.split(":", 2)
+        parts = data.split(":")
 
         if len(parts) != 3:
             await query.answer("Choix invalide.")
