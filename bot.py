@@ -1,7 +1,11 @@
 
+
 import os
+import json
 import asyncio
 import logging
+import sqlite3
+import time
 import requests
 import pandas as pd
 import numpy as np
@@ -29,6 +33,9 @@ if not TOKEN:
 
 BINANCE_URL = "https://api.binance.com"
 
+# Emplacement de la mémoire persistante.
+DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
+
 CLASSIC_CRYPTOS = [
     "BTC", "ETH", "BNB", "SOL", "XRP",
     "ADA", "DOGE", "TRX", "AVAX", "LINK",
@@ -36,7 +43,6 @@ CLASSIC_CRYPTOS = [
     "TON", "SUI", "HBAR", "ETC", "NEAR",
 ]
 
-# Horizon demandé : intervalle des bougies + nombre de bougies futures.
 DURATIONS = {
     "1m":  ("1 minute", "1m", 1),
     "5m":  ("5 minutes", "1m", 5),
@@ -50,8 +56,13 @@ DURATIONS = {
     "1w":  ("7 jours", "4h", 42),
 }
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+INTERVAL_MS = {
+    "1m": 60_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "1h": 3_600_000,
+    "4h": 14_400_000,
+}
 
 FEATURES = [
     "return_1",
@@ -65,6 +76,181 @@ FEATURES = [
     "volatility",
     "volume_ratio",
 ]
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+
+logger = logging.getLogger(__name__)
+
+
+# ==========================================
+# BASE DE DONNEES : MEMOIRE PERMANENTE
+# ==========================================
+
+def db_connect():
+    return sqlite3.connect(DB_PATH, timeout=30)
+
+
+def init_database():
+    with db_connect() as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                duration TEXT NOT NULL,
+                interval TEXT NOT NULL,
+                horizon INTEGER NOT NULL,
+                entry_price REAL NOT NULL,
+                predicted_probability REAL NOT NULL,
+                features_json TEXT NOT NULL,
+                due_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                actual_price REAL,
+                actual_direction INTEGER,
+                created_at INTEGER NOT NULL,
+                verified_at INTEGER
+            )
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_observations_pending
+            ON observations(status, due_at)
+        """)
+
+        db.commit()
+
+    logger.info("Base de mémoire initialisée.")
+
+
+def save_observation(
+    symbol,
+    duration,
+    interval,
+    horizon,
+    entry_price,
+    probability,
+    features,
+    candle_close_time,
+):
+    duration_ms = INTERVAL_MS[interval] * horizon
+    due_at = int(candle_close_time) + duration_ms
+
+    with db_connect() as db:
+        cursor = db.execute("""
+            INSERT INTO observations (
+                symbol,
+                duration,
+                interval,
+                horizon,
+                entry_price,
+                predicted_probability,
+                features_json,
+                due_at,
+                status,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        """, (
+            symbol,
+            duration,
+            interval,
+            horizon,
+            float(entry_price),
+            float(probability),
+            json.dumps(features),
+            due_at,
+            int(time.time() * 1000),
+        ))
+
+        db.commit()
+        return cursor.lastrowid
+
+
+def get_pending_observations():
+    with db_connect() as db:
+        rows = db.execute("""
+            SELECT id, symbol, interval, entry_price, due_at
+            FROM observations
+            WHERE status = 'pending'
+              AND due_at <= ?
+            ORDER BY due_at ASC
+            LIMIT 100
+        """, (int(time.time() * 1000),)).fetchall()
+
+    return rows
+
+
+def mark_observation_verified(
+    observation_id,
+    actual_price,
+    direction,
+):
+    with db_connect() as db:
+        db.execute("""
+            UPDATE observations
+            SET status = 'verified',
+                actual_price = ?,
+                actual_direction = ?,
+                verified_at = ?
+            WHERE id = ?
+              AND status = 'pending'
+        """, (
+            float(actual_price),
+            int(direction),
+            int(time.time() * 1000),
+            observation_id,
+        ))
+
+        db.commit()
+
+
+def get_verified_examples(symbol, duration):
+    with db_connect() as db:
+        rows = db.execute("""
+            SELECT features_json, actual_direction
+            FROM observations
+            WHERE symbol = ?
+              AND duration = ?
+              AND status = 'verified'
+            ORDER BY verified_at DESC
+            LIMIT 2000
+        """, (symbol, duration)).fetchall()
+
+    examples = []
+
+    for features_json, direction in rows:
+        try:
+            values = json.loads(features_json)
+
+            if all(
+                key in values and np.isfinite(values[key])
+                for key in FEATURES
+            ):
+                examples.append((values, int(direction)))
+
+        except (ValueError, TypeError, json.JSONDecodeError):
+            continue
+
+    return examples
+
+
+def get_memory_stats():
+    with db_connect() as db:
+        total = db.execute(
+            "SELECT COUNT(*) FROM observations"
+        ).fetchone()[0]
+
+        verified = db.execute(
+            "SELECT COUNT(*) FROM observations WHERE status = 'verified'"
+        ).fetchone()[0]
+
+        pending = db.execute(
+            "SELECT COUNT(*) FROM observations WHERE status = 'pending'"
+        ).fetchone()[0]
+
+    return total, verified, pending
 
 
 # ==========================================
@@ -84,7 +270,6 @@ def get_candles(symbol, interval):
     )
 
     response.raise_for_status()
-
     data = response.json()
 
     if not isinstance(data, list) or len(data) < 250:
@@ -101,13 +286,144 @@ def get_candles(symbol, interval):
     for column in ["open", "high", "low", "close", "volume"]:
         df[column] = pd.to_numeric(df[column])
 
-    # Ne pas utiliser la bougie actuellement en formation.
+    df["time"] = pd.to_numeric(df["time"])
+    df["close_time"] = pd.to_numeric(df["close_time"])
+
+    # Exclusion de la bougie encore en formation.
     df = df.iloc[:-1].copy()
 
     if len(df) < 200:
         raise ValueError("Pas assez de bougies complètes.")
 
     return df.reset_index(drop=True)
+
+
+def get_price_at_due_time(symbol, interval, due_at):
+
+    interval_ms = INTERVAL_MS[interval]
+
+    response = requests.get(
+        f"{BINANCE_URL}/api/v3/klines",
+        params={
+            "symbol": symbol,
+            "interval": interval,
+            "startTime": due_at,
+            "endTime": due_at + interval_ms * 4,
+            "limit": 5,
+        },
+        timeout=20,
+    )
+
+    response.raise_for_status()
+    candles = response.json()
+
+    if not candles:
+        return None
+
+    # On retient la première bougie ouverte à partir de l'échéance.
+    valid = [
+        candle for candle in candles
+        if int(candle[0]) >= due_at
+    ]
+
+    if not valid:
+        return None
+
+    return float(valid[0][4])
+
+
+# ==========================================
+# VERIFICATION AUTOMATIQUE
+# ==========================================
+
+def verify_pending_observations():
+
+    pending = get_pending_observations()
+
+    for row in pending:
+
+        observation_id, symbol, interval, entry_price, due_at = row
+
+        try:
+            actual_price = get_price_at_due_time(
+                symbol,
+                interval,
+                due_at,
+            )
+
+            if actual_price is None:
+                continue
+
+            direction = int(actual_price > entry_price)
+
+            mark_observation_verified(
+                observation_id,
+                actual_price,
+                direction,
+            )
+
+            logger.info(
+                "Observation %s vérifiée : %s",
+                observation_id,
+                symbol,
+            )
+
+        except Exception:
+            logger.exception(
+                "Impossible de vérifier l'observation %s",
+                observation_id,
+            )
+
+
+async def memory_monitor(application, stop_event):
+
+    logger.info("Surveillance de la mémoire activée.")
+
+    while not stop_event.is_set():
+
+        try:
+            await asyncio.to_thread(
+                verify_pending_observations
+            )
+
+        except Exception:
+            logger.exception("Erreur de surveillance mémoire.")
+
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(),
+                timeout=60,
+            )
+        except asyncio.TimeoutError:
+            pass
+
+    logger.info("Surveillance de la mémoire arrêtée.")
+
+
+async def post_init(application):
+
+    stop_event = asyncio.Event()
+
+    application.bot_data["memory_stop"] = stop_event
+
+    application.bot_data["memory_task"] = application.create_task(
+        memory_monitor(application, stop_event)
+    )
+
+
+async def post_shutdown(application):
+
+    stop_event = application.bot_data.get("memory_stop")
+    task = application.bot_data.get("memory_task")
+
+    if stop_event:
+        stop_event.set()
+
+    if task:
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 # ==========================================
@@ -165,7 +481,6 @@ def build_features(df):
     features["ema200_gap"] = close / ema200 - 1
 
     features["rsi"] = calculate_rsi(close) / 100
-
     features["macd"] = macd / close
 
     features["volatility"] = (
@@ -184,16 +499,14 @@ def build_features(df):
 
 
 # ==========================================
-# MOTEUR PREDICTIF EXPERIMENTAL
+# APPRENTISSAGE EXPERIMENTAL
 # ==========================================
 
-def predict_market(symbol, interval, horizon):
+def predict_market(symbol, duration, interval, horizon):
 
     df = get_candles(symbol, interval)
-
     features = build_features(df)
 
-    # Direction réellement observée après l'horizon demandé.
     future_close = df["close"].shift(-horizon)
 
     target = (
@@ -202,19 +515,41 @@ def predict_market(symbol, interval, horizon):
 
     dataset = features.copy()
     dataset["target"] = target
-
     dataset = dataset.dropna()
 
     if len(dataset) < 150:
         raise ValueError("Historique exploitable insuffisant.")
 
-    X = dataset[FEATURES]
-    y = dataset["target"].astype(int)
+    X = dataset[FEATURES].copy()
+    y = dataset["target"].astype(int).copy()
+
+    # Ajout des observations réellement vérifiées en mémoire.
+    memory = get_verified_examples(symbol, duration)
+
+    if memory:
+        memory_X = pd.DataFrame(
+            [item[0] for item in memory],
+            columns=FEATURES,
+        )
+
+        memory_y = pd.Series(
+            [item[1] for item in memory],
+            dtype=int,
+        )
+
+        X = pd.concat(
+            [X, memory_X],
+            ignore_index=True,
+        )
+
+        y = pd.concat(
+            [y, memory_y],
+            ignore_index=True,
+        )
 
     if y.nunique() < 2:
         raise ValueError("Historique trop uniforme.")
 
-    # Modèle statistique entraîné sur les données historiques.
     model = make_pipeline(
         StandardScaler(),
         LogisticRegression(
@@ -226,7 +561,6 @@ def predict_market(symbol, interval, horizon):
 
     model.fit(X, y)
 
-    # Dernière bougie entièrement terminée.
     latest = features.iloc[[-1]][FEATURES]
 
     if latest.isna().any().any():
@@ -234,15 +568,13 @@ def predict_market(symbol, interval, horizon):
 
     probabilities = model.predict_proba(latest)[0]
 
-    classes = model.named_steps[
-        "logisticregression"
-    ].classes_
+    classifier = model.named_steps["logisticregression"]
+    classes = list(classifier.classes_)
 
     probability_up = float(
-        probabilities[list(classes).index(1)]
+        probabilities[classes.index(1)]
     )
 
-    # Seuils prudents : zone neutre entre les deux.
     if probability_up >= 0.55:
         arrow = "⬆️"
     elif probability_up <= 0.45:
@@ -250,7 +582,21 @@ def predict_market(symbol, interval, horizon):
     else:
         arrow = "↔️"
 
-    return arrow
+    saved_features = {
+        key: float(latest.iloc[0][key])
+        for key in FEATURES
+    }
+
+    entry_price = float(df.iloc[-1]["close"])
+    candle_close_time = int(df.iloc[-1]["close_time"])
+
+    return {
+        "arrow": arrow,
+        "probability": probability_up,
+        "features": saved_features,
+        "entry_price": entry_price,
+        "candle_close_time": candle_close_time,
+    }
 
 
 # ==========================================
@@ -291,11 +637,9 @@ def duration_keyboard():
 
         for code, values in items[i:i + 2]:
 
-            label = values[0]
-
             row.append(
                 InlineKeyboardButton(
-                    label,
+                    values[0],
                     callback_data=f"duration_{code}",
                 )
             )
@@ -359,16 +703,37 @@ async def show_panel(message, context):
 
     try:
 
-        arrow = await asyncio.to_thread(
+        result = await asyncio.to_thread(
             predict_market,
             symbol,
+            duration,
             interval,
             horizon,
         )
 
-        # Affichage conservé : uniquement la grande flèche.
+        # Enregistrement permanent de l'observation.
+        observation_id = await asyncio.to_thread(
+            save_observation,
+            symbol,
+            duration,
+            interval,
+            horizon,
+            result["entry_price"],
+            result["probability"],
+            result["features"],
+            result["candle_close_time"],
+        )
+
+        logger.info(
+            "Observation %s enregistrée pour %s (%s).",
+            observation_id,
+            symbol,
+            duration,
+        )
+
+        # Interface minimaliste conservée.
         await message.edit_text(
-            arrow,
+            result["arrow"],
             reply_markup=panel_keyboard(),
         )
 
@@ -397,6 +762,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==========================================
+# STATISTIQUES DE MEMOIRE
+# ==========================================
+
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    total, verified, pending = await asyncio.to_thread(
+        get_memory_stats
+    )
+
+    await update.message.reply_text(
+        "🧠 MÉMOIRE DU BOT\n\n"
+        f"Observations enregistrées : {total}\n"
+        f"Observations vérifiées : {verified}\n"
+        f"En attente de vérification : {pending}\n\n"
+        "Les observations vérifiées peuvent être "
+        "réutilisées lors des prochains entraînements."
+    )
+
+
+# ==========================================
 # BOUTONS
 # ==========================================
 
@@ -411,7 +796,6 @@ async def button_handler(
 
     data = query.data
 
-    # RESET
     if data == "reset":
 
         context.user_data.clear()
@@ -423,7 +807,6 @@ async def button_handler(
 
         return
 
-    # MENU CRYPTO
     if data == "crypto_menu":
 
         await query.edit_message_text(
@@ -433,7 +816,6 @@ async def button_handler(
 
         return
 
-    # CHOIX CRYPTO
     if data.startswith("crypto_"):
 
         crypto = data.replace("crypto_", "", 1)
@@ -442,7 +824,6 @@ async def button_handler(
             return
 
         context.user_data["symbol"] = crypto + "USDT"
-
         context.user_data.pop("duration", None)
 
         await query.edit_message_text(
@@ -452,7 +833,6 @@ async def button_handler(
 
         return
 
-    # MENU DUREE
     if data == "duration_menu":
 
         if not context.user_data.get("symbol"):
@@ -471,7 +851,6 @@ async def button_handler(
 
         return
 
-    # CHOIX DUREE
     if data.startswith("duration_"):
 
         duration = data.replace("duration_", "", 1)
@@ -481,7 +860,9 @@ async def button_handler(
 
         context.user_data["duration"] = duration
 
-        await query.edit_message_text("Analyse en cours...")
+        await query.edit_message_text(
+            "Analyse en cours..."
+        )
 
         await show_panel(query.message, context)
 
@@ -494,14 +875,22 @@ async def button_handler(
 
 def main():
 
+    init_database()
+
     application = (
         Application.builder()
         .token(TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
 
     application.add_handler(
         CommandHandler("start", start)
+    )
+
+    application.add_handler(
+        CommandHandler("stats", stats)
     )
 
     application.add_handler(
