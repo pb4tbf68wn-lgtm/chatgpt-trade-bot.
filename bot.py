@@ -1,5 +1,4 @@
 
-
 import os
 import json
 import time
@@ -43,7 +42,7 @@ TOKEN = os.getenv("TOKEN")
 BINANCE_URL = "https://api.binance.com/api/v3/klines"
 DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
 
-LABEL_VERSION = 2
+LABEL_VERSION = 3
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -494,46 +493,21 @@ def build_features(df):
 
 
 # ============================================================
-# DATASET : DIRECTION SUR TOUTE LA DURÉE
+# DATASET : DIRECTION NETTE SUR LA DURÉE
 # ============================================================
 
 def build_dataset(df, horizon):
     features = build_features(df)
     close = features["close"]
 
-    future_returns = []
+    features["future_close"] = close.shift(-horizon)
 
-    for step in range(1, horizon + 1):
-        previous_close = close.shift(-(step - 1))
-        next_close = close.shift(-step)
-
-        future_returns.append(
-            next_close / previous_close - 1
-        )
-
-    future_moves = pd.concat(
-        future_returns,
-        axis=1,
-    )
-
-    complete_path = future_moves.notna().all(axis=1)
-
-    bullish_count = (
-        future_moves > 0
-    ).sum(axis=1)
-
-    bearish_count = (
-        future_moves < 0
-    ).sum(axis=1)
+    complete_path = features["future_close"].notna()
 
     features["target"] = np.where(
-        bullish_count > bearish_count,
+        features["future_close"] > close,
         1.0,
-        np.where(
-            bearish_count > bullish_count,
-            0.0,
-            np.nan,
-        ),
+        0.0,
     )
 
     features.loc[
@@ -889,28 +863,10 @@ def verify_pending_observations():
                 continue
 
             entry_price = float(row["entry_price"])
-            previous_close = entry_price
+            actual_price = float(candles[-1][4])
 
-            bullish_count = 0
-            bearish_count = 0
-
-            for candle in candles:
-                candle_close = float(candle[4])
-
-                if candle_close > previous_close:
-                    bullish_count += 1
-                elif candle_close < previous_close:
-                    bearish_count += 1
-
-                previous_close = candle_close
-
-            actual_direction = int(
-                bullish_count > bearish_count
-            )
-
-            actual_price = float(
-                candles[-1][4]
-            )
+            # Direction nette : prix final > prix d'entrée
+            actual_direction = int(actual_price > entry_price)
 
             with db_connection() as db:
                 db.execute("""
@@ -934,12 +890,11 @@ def verify_pending_observations():
 
             logger.info(
                 "Période vérifiée : %s %s | "
-                "Bougies positives : %s | "
-                "Bougies négatives : %s",
+                "Prix final : %.4f | Direction : %s",
                 row["symbol"],
                 row["duration"],
-                bullish_count,
-                bearish_count,
+                actual_price,
+                "HAUSSE" if actual_direction else "BAISSE",
             )
 
         except Exception as error:
@@ -1132,7 +1087,7 @@ async def show_stats(update, context):
         f"Résultats concordants : {correct}\n"
         f"Taux de concordance : {accuracy:.1f} %\n\n"
         "Les résultats sont calculés sur la direction "
-        "majoritaire des bougies de chaque période.\n\n"
+        "nette (prix final vs prix d'entrée).\n\n"
         "Les statistiques passées ne garantissent "
         "pas les résultats futurs.",
         reply_markup=panel_keyboard(),
@@ -1176,37 +1131,92 @@ async def show_prediction(
 
         probability = result["probability"]
         agreement = result["agreement"]
+        features = result["features"]
+        price = result["price"]
+        regime = result["regime"]
+
+        rsi = features.get("rsi", 50)
+        macd_hist = features.get("macd_hist", 0)
+        bb_position = features.get("bb_position", 0.5)
+        atr_ratio = features.get("atr_ratio", 0.01)
 
         if probability >= 0.55 and agreement >= 0.75:
             arrow = "⬆️"
-
+            signal = "ACHAT (LONG)"
+            direction_text = "HAUSSE probable"
         elif probability <= 0.45 and agreement >= 0.75:
             arrow = "⬇️"
-
+            signal = "VENTE (SHORT)"
+            direction_text = "BAISSE probable"
         else:
             arrow = "↔️"
+            signal = "ATTENDRE"
+            direction_text = "Pas de signal clair"
+
+        # SL / TP basés sur ATR
+        risk = 1.5 * atr_ratio * price
+        reward = 2.0 * risk
+
+        if signal == "ACHAT (LONG)":
+            sl = price - risk
+            tp = price + reward
+        elif signal == "VENTE (SHORT)":
+            sl = price + risk
+            tp = price - reward
+        else:
+            sl = tp = None
+
+        # Message d'analyse de la courbe
+        message = (
+            f"{arrow} {symbol} — {duration}\n\n"
+            f"Analyse de la courbe :\n"
+            f"• Régime de marché : {regime}\n"
+            f"• RSI : {rsi:.1f}\n"
+            f"• MACD Hist : {macd_hist:.5f}\n"
+            f"• Position Bollinger : {bb_position:.2f}\n"
+            f"• ATR ratio : {atr_ratio:.4f}\n\n"
+            f"Prédiction trading :\n"
+            f"• Direction : {direction_text}\n"
+            f"• Probabilité hausse : {probability*100:.1f} %\n"
+            f"• Accord des modèles : {agreement*100:.0f} %\n"
+            f"• Signal : {signal}\n"
+            f"• Prix d'entrée : {price:.4f}\n"
+        )
+
+        if sl is not None:
+            message += (
+                f"• Stop Loss suggéré : {sl:.4f}\n"
+                f"• Take Profit suggéré : {tp:.4f}\n"
+            )
+
+        message += (
+            f"\nValidation historique : {result['accuracy']*100:.1f} %\n"
+            "⚠️ Analyse expérimentale uniquement. "
+            "Aucun conseil en investissement."
+        )
 
         save_prediction(
             symbol=symbol,
             duration=duration,
-            entry_price=result["price"],
+            entry_price=price,
             probability=probability,
-            features=result["features"],
+            features=features,
             due_open=result["due_open"],
         )
 
         await query.message.reply_text(
-            arrow,
+            message,
             reply_markup=panel_keyboard(),
         )
 
         logger.info(
             "%s %s | probabilité %.4f | "
-            "accord %.2f | validation %.2f",
+            "accord %.2f | signal %s | validation %.2f",
             symbol,
             duration,
             probability,
             agreement,
+            signal,
             result["accuracy"],
         )
 
@@ -1317,7 +1327,7 @@ async def stats_command(update, context):
         f"En attente : {pending}\n"
         f"Concordantes : {correct}\n"
         f"Taux de concordance : {accuracy:.1f} %\n\n"
-        "Résultats historiques uniquement."
+        "Résultats historiques uniquement (direction nette)."
     )
 
 
