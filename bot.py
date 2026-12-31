@@ -42,7 +42,7 @@ TOKEN = os.getenv("TOKEN")
 BINANCE_URL = "https://api.binance.com/api/v3/klines"
 DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
 
-LABEL_VERSION = 6
+LABEL_VERSION = 8
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -71,18 +71,17 @@ DURATIONS = {
     "7 jours": ("1h", 168),
 }
 
-# Seuil de mouvement significatif selon la durée (en %)
 MIN_MOVE = {
-    "1m": 0.15,
-    "5m": 0.25,
-    "15m": 0.40,
-    "30m": 0.55,
-    "1h": 0.70,
-    "2h": 0.90,
-    "4h": 1.20,
-    "12h": 1.80,
-    "24h": 2.50,
-    "7 jours": 5.00,
+    "1m": 0.20,
+    "5m": 0.35,
+    "15m": 0.50,
+    "30m": 0.70,
+    "1h": 0.90,
+    "2h": 1.20,
+    "4h": 1.60,
+    "12h": 2.20,
+    "24h": 3.00,
+    "7 jours": 6.00,
 }
 
 INTERVAL_MS = {
@@ -106,11 +105,12 @@ FEATURE_COLUMNS = [
     "volume_ratio",
     "momentum_10", "momentum_20", "momentum_50",
     "slope_10", "slope_20", "slope_50",
-    "curvature_20",
+    "curvature_20", "acceleration",
     "dist_high_20", "dist_low_20",
     "higher_highs", "lower_lows",
     "price_position_range",
-    "regime_score",
+    "regime_score", "trend_strength",
+    "swing_high", "swing_low",
 ]
 
 
@@ -276,7 +276,7 @@ def get_candles(symbol, interval, limit=1000):
 
 
 # ============================================================
-# INDICATEURS + ANALYSE DE COURBE
+# INDICATEURS + ANALYSE PRÉCISE DE LA COURBE
 # ============================================================
 
 def calculate_rsi(close, period=14):
@@ -359,7 +359,7 @@ def build_features(df):
     data["momentum_20"] = close / close.shift(20) - 1
     data["momentum_50"] = close / close.shift(50) - 1
 
-    # Analyse de courbe
+    # Analyse précise de la courbe
     data["slope_10"] = close.rolling(10).apply(
         lambda x: linear_slope(pd.Series(x), 10), raw=False
     )
@@ -370,6 +370,7 @@ def build_features(df):
         lambda x: linear_slope(pd.Series(x), 50), raw=False
     )
     data["curvature_20"] = data["slope_10"] - data["slope_20"]
+    data["acceleration"] = data["curvature_20"].diff(5)
 
     high_20 = high.rolling(20).max()
     low_20 = low.rolling(20).min()
@@ -380,20 +381,25 @@ def build_features(df):
     data["higher_highs"] = (high > high.shift(1)).rolling(10).mean()
     data["lower_lows"] = (low < low.shift(1)).rolling(10).mean()
 
-    # Score de régime simple
+    # Swing detection simple
+    data["swing_high"] = ((high > high.shift(1)) & (high > high.shift(-1))).astype(float).rolling(10).mean()
+    data["swing_low"] = ((low < low.shift(1)) & (low < low.shift(-1))).astype(float).rolling(10).mean()
+
+    # Régime + force de tendance
     ema20 = close.ewm(span=20, adjust=False).mean()
     ema50 = close.ewm(span=50, adjust=False).mean()
     data["regime_score"] = np.where(
         (close > ema20) & (ema20 > ema50), 1.0,
         np.where((close < ema20) & (ema20 < ema50), -1.0, 0.0)
     )
+    data["trend_strength"] = (ema20 - ema50) / close
 
     data = data.replace([np.inf, -np.inf], np.nan)
     return data
 
 
 # ============================================================
-# DATASET (mouvements significatifs uniquement)
+# DATASET
 # ============================================================
 
 def build_dataset(df, horizon, duration):
@@ -406,7 +412,6 @@ def build_dataset(df, horizon, duration):
     move_pct = (features["future_close"] / close - 1) * 100
     min_move = MIN_MOVE.get(duration, 0.5)
 
-    # 1 = hausse significative, 0 = baisse significative, NaN = mouvement trop petit
     features["target"] = np.where(
         move_pct > min_move, 1.0,
         np.where(move_pct < -min_move, 0.0, np.nan)
@@ -431,31 +436,31 @@ def create_models():
             LogisticRegression(
                 max_iter=1000,
                 class_weight="balanced",
-                C=0.8,
+                C=1.2,
                 random_state=42,
             ),
         ),
         "random_forest": RandomForestClassifier(
-            n_estimators=500,
-            max_depth=14,
-            min_samples_leaf=3,
+            n_estimators=700,
+            max_depth=18,
+            min_samples_leaf=2,
             class_weight="balanced",
             random_state=42,
             n_jobs=-1,
         ),
         "extra_trees": ExtraTreesClassifier(
-            n_estimators=500,
-            max_depth=14,
-            min_samples_leaf=3,
+            n_estimators=700,
+            max_depth=18,
+            min_samples_leaf=2,
             class_weight="balanced",
             random_state=42,
             n_jobs=-1,
         ),
         "gradient_boosting": HistGradientBoostingClassifier(
-            max_iter=300,
-            learning_rate=0.03,
-            max_leaf_nodes=30,
-            l2_regularization=0.2,
+            max_iter=400,
+            learning_rate=0.02,
+            max_leaf_nodes=40,
+            l2_regularization=0.1,
             random_state=42,
         ),
     }
@@ -492,14 +497,14 @@ def train_and_predict(symbol, duration):
 
     X, y, _ = build_dataset(df, horizon, duration)
 
-    if len(X) < 200:
+    if len(X) < 160:
         raise ValueError("Historique insuffisant pour entraîner les modèles.")
     if y.nunique() < 2:
         raise ValueError("Pas assez de mouvements significatifs dans les données.")
 
     split = int(len(X) * 0.80)
-    train_end = max(split - horizon, int(len(X) * 0.6))
-    if train_end < 100 or len(X) - split < 20:
+    train_end = max(split - horizon, int(len(X) * 0.5))
+    if train_end < 70 or len(X) - split < 12:
         raise ValueError("Pas assez de données pour valider le modèle.")
 
     X_train, y_train = X.iloc[:train_end], y.iloc[:train_end]
@@ -625,13 +630,12 @@ def verify_pending_observations():
             move_pct = (actual_price / entry_price - 1) * 100
             min_move = MIN_MOVE.get(row["duration"], 0.5)
 
-            # Direction uniquement si mouvement significatif
             if move_pct > min_move:
                 actual_direction = 1
             elif move_pct < -min_move:
                 actual_direction = 0
             else:
-                continue  # Mouvement trop petit, on ignore
+                continue
 
             with db_connection() as db:
                 db.execute("""
@@ -779,7 +783,7 @@ async def show_prediction(update, context, symbol, duration):
         probability = result["probability"]
         agreement = result["agreement"]
 
-        # Décision finale (toujours une flèche)
+        # Décision finale
         arrow = "⬆️" if probability >= 0.5 else "⬇️"
 
         save_prediction(
