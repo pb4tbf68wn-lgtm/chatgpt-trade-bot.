@@ -756,7 +756,7 @@ async def reset_memory(update, context):
 
 
 # ============================================================
-# AFFICHAGE VISUEL (TEXTE STYLE NÉON)
+# AFFICHAGE : UNIQUEMENT LA FLÈCHE
 # ============================================================
 
 async def show_prediction(update, context, symbol, duration):
@@ -767,27 +767,7 @@ async def show_prediction(update, context, symbol, duration):
         result = await asyncio.to_thread(train_and_predict, symbol, duration)
         probability = result["probability"]
 
-        is_up = probability >= 0.5
-        direction = "HAUSSE" if is_up else "BAISSE"
-        arrow = "⬆️" if is_up else "⬇️"
-
-        message = (
-            f"<b>🤖 TRADE BOT</b>\n"
-            f"<code>{symbol} | {duration}</code>\n\n"
-            f"{arrow} <b>{direction}</b>\n"
-            f"<i>LECTURE DU MARCHÉ</i>\n\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"💰 <b>Prix :</b> <code>{result['price']:,.2f} USDT</code>\n"
-            f"📊 <b>Probabilité :</b> <code>{probability:.1%}</code>\n"
-            f"📈 <b>Régime :</b> <code>{result['regime']}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━\n\n"
-            f"<b>ANALYSE TECHNIQUE</b>\n"
-            f"RSI : <code>{result['features'].get('rsi', 0):.1f}</code>\n"
-            f"MACD : <code>{result['features'].get('macd', 0)*10000:.2f}</code>\n"
-            f"EMA 9 : <code>{result['features'].get('ema_gap_9', 0)*100:.2f}%</code>\n"
-            f"Volatilité : <code>{result['features'].get('volatility_20', 0)*100:.2f}%</code>\n\n"
-            f"<i>Données Binance • Lecture descriptive</i>"
-        )
+        arrow = "⬆️" if probability >= 0.5 else "⬇️"
 
         save_prediction(
             symbol=symbol,
@@ -798,11 +778,7 @@ async def show_prediction(update, context, symbol, duration):
             due_open=result["due_open"],
         )
 
-        await query.message.reply_text(
-            message,
-            parse_mode="HTML",
-            reply_markup=panel_keyboard(),
-        )
+        await query.message.reply_text(arrow, reply_markup=panel_keyboard())
 
         logger.info(
             "%s %s | proba %.4f | accord %.2f",
