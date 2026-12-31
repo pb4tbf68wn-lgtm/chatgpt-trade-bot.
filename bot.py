@@ -6,10 +6,18 @@ import time
 import sqlite3
 import logging
 import asyncio
+from io import BytesIO
 
 import requests
 import numpy as np
 import pandas as pd
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+from matplotlib.patches import Rectangle
 
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -21,7 +29,14 @@ from sklearn.ensemble import (
 )
 from sklearn.metrics import accuracy_score, brier_score_loss
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+)
+from telegram.error import BadRequest
+
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -39,6 +54,7 @@ BINANCE_URL = "https://api.binance.com/api/v3/klines"
 DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
 
 LABEL_VERSION = 2
+CHART_REFRESH_SECONDS = 5
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -54,8 +70,6 @@ CRYPTO = [
     "TON", "SUI", "HBAR", "ETC", "NEAR",
 ]
 
-# Intervalle de données Binance + nombre de bougies
-# correspondant à la durée complète à analyser.
 DURATIONS = {
     "1m": ("1m", 1),
     "5m": ("1m", 5),
@@ -137,7 +151,6 @@ def init_database():
             )
         """)
 
-        # Migration pour les anciennes bases de données.
         columns = {
             row["name"]
             for row in db.execute(
@@ -317,9 +330,7 @@ def get_candles(symbol, interval, limit=1000):
     data = response.json()
 
     if not isinstance(data, list) or len(data) < 150:
-        raise ValueError(
-            "Pas assez de données disponibles."
-        )
+        raise ValueError("Pas assez de données disponibles.")
 
     columns = [
         "open_time",
@@ -356,7 +367,6 @@ def get_candles(symbol, interval, limit=1000):
 
     df = df.dropna().reset_index(drop=True)
 
-    # Retirer la dernière bougie si elle n'est pas terminée.
     now_ms = int(time.time() * 1000)
 
     df = df[
@@ -369,6 +379,383 @@ def get_candles(symbol, interval, limit=1000):
         )
 
     return df.reset_index(drop=True)
+
+
+# ============================================================
+# GRAPHIQUE EN DIRECT
+# ============================================================
+
+def get_live_chart_data(symbol):
+    response = requests.get(
+        BINANCE_URL,
+        params={
+            "symbol": symbol + "USDT",
+            "interval": "1m",
+            "limit": 100,
+        },
+        timeout=15,
+    )
+
+    response.raise_for_status()
+    raw = response.json()
+
+    if not isinstance(raw, list) or len(raw) < 10:
+        raise ValueError("Données du graphique indisponibles.")
+
+    columns = [
+        "open_time",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "close_time",
+        "quote_volume",
+        "trades",
+        "taker_buy_base",
+        "taker_buy_quote",
+        "ignore",
+    ]
+
+    df = pd.DataFrame(raw, columns=columns)
+
+    for column in [
+        "open_time",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "close_time",
+    ]:
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce",
+        )
+
+    df = df.dropna()
+
+    # On garde les bougies terminées.
+    now_ms = int(time.time() * 1000)
+
+    df = df[
+        df["close_time"] < now_ms
+    ].copy()
+
+    if df.empty:
+        raise ValueError("Aucune bougie clôturée disponible.")
+
+    df["date"] = pd.to_datetime(
+        df["open_time"],
+        unit="ms",
+    )
+
+    return df.reset_index(drop=True)
+
+
+def create_live_chart(symbol):
+    df = get_live_chart_data(symbol)
+
+    fig, (ax, volume_ax) = plt.subplots(
+        2,
+        1,
+        figsize=(12, 7),
+        gridspec_kw={
+            "height_ratios": [4, 1],
+        },
+        sharex=True,
+    )
+
+    fig.patch.set_facecolor("#111827")
+
+    for axis in [ax, volume_ax]:
+        axis.set_facecolor("#111827")
+        axis.tick_params(colors="white")
+        axis.grid(
+            True,
+            alpha=0.15,
+            color="white",
+        )
+
+        for spine in axis.spines.values():
+            spine.set_color("#374151")
+
+    # Bougies japonaises.
+    for index, candle in df.iterrows():
+        open_price = float(candle["open"])
+        close_price = float(candle["close"])
+        high_price = float(candle["high"])
+        low_price = float(candle["low"])
+
+        bullish = close_price >= open_price
+
+        color = "#22c55e" if bullish else "#ef4444"
+
+        ax.plot(
+            [index, index],
+            [low_price, high_price],
+            color=color,
+            linewidth=1,
+        )
+
+        body_bottom = min(open_price, close_price)
+        body_height = abs(close_price - open_price)
+
+        if body_height == 0:
+            body_height = max(
+                abs(open_price) * 0.00005,
+                0.00000001,
+            )
+
+        rectangle = Rectangle(
+            (index - 0.3, body_bottom),
+            0.6,
+            body_height,
+            facecolor=color,
+            edgecolor=color,
+            linewidth=0.7,
+        )
+
+        ax.add_patch(rectangle)
+
+        volume_ax.bar(
+            index,
+            float(candle["volume"]),
+            color=color,
+            width=0.65,
+        )
+
+    latest = float(df["close"].iloc[-1])
+    first = float(df["close"].iloc[0])
+
+    change = (
+        (latest / first) - 1
+    ) * 100
+
+    change_color = (
+        "#22c55e" if change >= 0 else "#ef4444"
+    )
+
+    ax.axhline(
+        latest,
+        color="#facc15",
+        linestyle="--",
+        linewidth=0.8,
+        alpha=0.8,
+    )
+
+    ax.set_title(
+        f"{symbol}/USDT  |  {latest:.8g} USDT",
+        color="white",
+        fontsize=15,
+        pad=15,
+    )
+
+    ax.text(
+        0.99,
+        0.94,
+        f"{change:+.2f} % sur le graphique",
+        transform=ax.transAxes,
+        ha="right",
+        color=change_color,
+        fontsize=10,
+    )
+
+    ax.set_ylabel(
+        "Prix",
+        color="white",
+    )
+
+    volume_ax.set_ylabel(
+        "Volume",
+        color="white",
+    )
+
+    volume_ax.set_xlabel(
+        "Heure",
+        color="white",
+    )
+
+    tick_positions = np.linspace(
+        0,
+        len(df) - 1,
+        min(8, len(df)),
+        dtype=int,
+    )
+
+    tick_labels = [
+        df["date"].iloc[position].strftime("%H:%M")
+        for position in tick_positions
+    ]
+
+    volume_ax.set_xticks(tick_positions)
+    volume_ax.set_xticklabels(
+        tick_labels,
+        rotation=25,
+        color="white",
+    )
+
+    ax.set_xlim(-1, len(df))
+    ax.set_ylabel("Prix USDT", color="white")
+
+    fig.tight_layout()
+
+    buffer = BytesIO()
+
+    fig.savefig(
+        buffer,
+        format="png",
+        dpi=110,
+        facecolor=fig.get_facecolor(),
+        bbox_inches="tight",
+    )
+
+    plt.close(fig)
+
+    buffer.seek(0)
+    buffer.name = f"{symbol}_graphique.png"
+
+    return buffer
+
+
+def chart_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "🔄 Changer de crypto",
+                callback_data="chart_change",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "⏹ Arrêter le direct",
+                callback_data="chart_stop",
+            )
+        ],
+    ])
+
+
+async def stop_chart_task(chat_id, application):
+    tasks = application.bot_data.setdefault(
+        "chart_tasks",
+        {},
+    )
+
+    task = tasks.pop(chat_id, None)
+
+    if task and not task.done():
+        task.cancel()
+
+
+async def live_chart_loop(
+    application,
+    chat_id,
+    message_id,
+    symbol,
+):
+    while True:
+        await asyncio.sleep(CHART_REFRESH_SECONDS)
+
+        try:
+            buffer = await asyncio.to_thread(
+                create_live_chart,
+                symbol,
+            )
+
+            media = InputMediaPhoto(
+                media=buffer,
+                caption=(
+                    f"📊 {symbol}/USDT — Graphique en direct\n"
+                    f"Actualisation toutes les "
+                    f"{CHART_REFRESH_SECONDS} secondes"
+                ),
+            )
+
+            await application.bot.edit_message_media(
+                chat_id=chat_id,
+                message_id=message_id,
+                media=media,
+                reply_markup=chart_keyboard(),
+            )
+
+        except asyncio.CancelledError:
+            raise
+
+        except BadRequest as error:
+            if "message is not modified" in str(error).lower():
+                continue
+
+            logger.warning(
+                "Modification du graphique impossible : %s",
+                error,
+            )
+
+            if "message to edit not found" in str(error).lower():
+                break
+
+        except Exception:
+            logger.exception(
+                "Erreur d'actualisation du graphique %s",
+                symbol,
+            )
+
+
+async def start_live_chart(
+    update,
+    context,
+    symbol,
+):
+    query = update.callback_query
+    chat_id = query.message.chat_id
+
+    await stop_chart_task(
+        chat_id,
+        context.application,
+    )
+
+    await query.answer(
+        "Chargement du graphique..."
+    )
+
+    try:
+        buffer = await asyncio.to_thread(
+            create_live_chart,
+            symbol,
+        )
+
+        message = await query.message.reply_photo(
+            photo=buffer,
+            caption=(
+                f"📊 {symbol}/USDT — Graphique en direct\n"
+                f"Actualisation toutes les "
+                f"{CHART_REFRESH_SECONDS} secondes"
+            ),
+            reply_markup=chart_keyboard(),
+        )
+
+        task = context.application.create_task(
+            live_chart_loop(
+                context.application,
+                chat_id,
+                message.message_id,
+                symbol,
+            )
+        )
+
+        context.application.bot_data.setdefault(
+            "chart_tasks",
+            {},
+        )[chat_id] = task
+
+    except Exception:
+        logger.exception(
+            "Impossible de créer le graphique."
+        )
+
+        await query.message.reply_text(
+            "Impossible de charger ce graphique pour le moment.",
+            reply_markup=main_keyboard(),
+        )
 
 
 # ============================================================
@@ -404,28 +791,22 @@ def build_features(df):
     low = data["low"]
     volume = data["volume"]
 
-    # Rendements historiques
     data["return_1"] = close.pct_change(1)
     data["return_3"] = close.pct_change(3)
     data["return_5"] = close.pct_change(5)
     data["return_12"] = close.pct_change(12)
     data["return_24"] = close.pct_change(24)
 
-    # Moyennes mobiles exponentielles
     for period in [9, 20, 50, 100]:
         ema = close.ewm(
             span=period,
             adjust=False,
         ).mean()
 
-        data[f"ema_gap_{period}"] = (
-            close / ema - 1
-        )
+        data[f"ema_gap_{period}"] = close / ema - 1
 
-    # RSI
     data["rsi"] = calculate_rsi(close)
 
-    # MACD
     ema12 = close.ewm(
         span=12,
         adjust=False,
@@ -449,7 +830,6 @@ def build_features(df):
         macd - macd_signal
     ) / close
 
-    # Bandes de Bollinger
     middle = close.rolling(20).mean()
     std = close.rolling(20).std()
 
@@ -466,7 +846,6 @@ def build_features(df):
 
     data["bb_width"] = width / middle
 
-    # ATR
     previous_close = close.shift(1)
 
     true_range = pd.concat([
@@ -479,36 +858,20 @@ def build_features(df):
 
     data["atr_ratio"] = atr / close
 
-    # Volatilité historique
     returns = close.pct_change()
 
-    data["volatility_10"] = (
-        returns.rolling(10).std()
-    )
+    data["volatility_10"] = returns.rolling(10).std()
+    data["volatility_20"] = returns.rolling(20).std()
 
-    data["volatility_20"] = (
-        returns.rolling(20).std()
-    )
-
-    # Volume relatif
     average_volume = volume.rolling(20).mean()
 
     data["volume_ratio"] = (
         volume / average_volume.replace(0, np.nan)
     )
 
-    # Momentum historique
-    data["momentum_10"] = (
-        close / close.shift(10) - 1
-    )
-
-    data["momentum_20"] = (
-        close / close.shift(20) - 1
-    )
-
-    data["momentum_50"] = (
-        close / close.shift(50) - 1
-    )
+    data["momentum_10"] = close / close.shift(10) - 1
+    data["momentum_20"] = close / close.shift(20) - 1
+    data["momentum_50"] = close / close.shift(50) - 1
 
     data = data.replace(
         [np.inf, -np.inf],
@@ -524,30 +887,23 @@ def build_features(df):
 
 def build_dataset(df, horizon):
     features = build_features(df)
-
     close = features["close"]
 
     future_returns = []
 
-    # Chaque rendement représente une bougie future.
-    # Aucune de ces valeurs futures n'est ajoutée à X.
     for step in range(1, horizon + 1):
         previous_close = close.shift(-(step - 1))
         next_close = close.shift(-step)
 
-        step_return = (
+        future_returns.append(
             next_close / previous_close - 1
         )
-
-        future_returns.append(step_return)
 
     future_moves = pd.concat(
         future_returns,
         axis=1,
     )
 
-    # On ne conserve que les lignes disposant
-    # de toutes les bougies futures nécessaires.
     complete_path = future_moves.notna().all(axis=1)
 
     bullish_count = (
@@ -558,9 +914,6 @@ def build_dataset(df, horizon):
         future_moves < 0
     ).sum(axis=1)
 
-    # 1 = majorité de bougies positives.
-    # 0 = majorité de bougies négatives.
-    # Les égalités sont exclues de l'apprentissage.
     features["target"] = np.where(
         bullish_count > bearish_count,
         1.0,
@@ -631,7 +984,6 @@ def create_models():
 
 def predict_up_probability(model, X):
     probabilities = model.predict_proba(X)[0]
-
     classes = list(model.classes_)
 
     if 1 not in classes:
@@ -697,11 +1049,7 @@ def train_and_predict(symbol, duration):
             "variations pour apprendre les deux directions."
         )
 
-    # Séparation chronologique.
     split = int(len(X) * 0.80)
-
-    # Écarter une zone correspondant à l'horizon
-    # pour limiter le chevauchement des périodes futures.
     train_end = split - horizon
 
     if train_end < 150 or len(X) - split < 30:
@@ -721,17 +1069,12 @@ def train_and_predict(symbol, duration):
         )
 
     models = create_models()
-
     test_predictions = []
 
-    for name, model in models.items():
-        model.fit(
-            X_train,
-            y_train,
-        )
+    for model in models.values():
+        model.fit(X_train, y_train)
 
         probabilities = model.predict_proba(X_test)
-
         classes = list(model.classes_)
 
         if 1 in classes:
@@ -740,9 +1083,7 @@ def train_and_predict(symbol, duration):
         else:
             up_probabilities = np.zeros(len(X_test))
 
-        test_predictions.append(
-            up_probabilities
-        )
+        test_predictions.append(up_probabilities)
 
     ensemble_test = np.mean(
         np.array(test_predictions),
@@ -771,10 +1112,7 @@ def train_and_predict(symbol, duration):
         len(y_test),
     )
 
-    # --------------------------------------------------------
-    # APPRENTISSAGE PERSISTANT
-    # --------------------------------------------------------
-
+    # Apprentissage persistant.
     X_final = X.copy()
     y_final = y.copy()
 
@@ -813,10 +1151,6 @@ def train_and_predict(symbol, duration):
             "Pas assez de classes pour effectuer la prédiction."
         )
 
-    # --------------------------------------------------------
-    # DONNÉES ACTUELLES
-    # --------------------------------------------------------
-
     latest_features = (
         build_features(df)
         .dropna(subset=FEATURE_COLUMNS)
@@ -831,10 +1165,7 @@ def train_and_predict(symbol, duration):
     current_predictions = []
 
     for model in models.values():
-        model.fit(
-            X_final,
-            y_final,
-        )
+        model.fit(X_final, y_final)
 
         probability = predict_up_probability(
             model,
@@ -867,8 +1198,6 @@ def train_and_predict(symbol, duration):
         df["open_time"].iloc[-1]
     )
 
-    # La première bougie future commence juste après
-    # la dernière bougie clôturée.
     due_open = (
         last_open + INTERVAL_MS[interval]
     )
@@ -894,7 +1223,7 @@ def train_and_predict(symbol, duration):
 
 
 # ============================================================
-# VÉRIFICATION DES PRÉDICTIONS SUR TOUTE LA PÉRIODE
+# VÉRIFICATION DES PRÉDICTIONS
 # ============================================================
 
 def verify_pending_observations():
@@ -936,23 +1265,18 @@ def verify_pending_observations():
             if not isinstance(candles, list):
                 continue
 
-            # Il faut disposer de toutes les bougies futures.
             if len(candles) < horizon:
                 continue
 
             candles = candles[:horizon]
 
-            # Vérifier que la première bougie correspond
-            # bien au début de la période attendue.
             if int(candles[0][0]) != int(row["due_open"]):
                 continue
 
-            # Attendre la clôture de la dernière bougie.
             if int(candles[-1][6]) >= now_ms:
                 continue
 
             entry_price = float(row["entry_price"])
-
             previous_close = entry_price
 
             bullish_count = 0
@@ -963,14 +1287,11 @@ def verify_pending_observations():
 
                 if candle_close > previous_close:
                     bullish_count += 1
-
                 elif candle_close < previous_close:
                     bearish_count += 1
 
                 previous_close = candle_close
 
-            # Même règle que celle utilisée pour construire
-            # les cibles d'apprentissage.
             actual_direction = int(
                 bullish_count > bearish_count
             )
@@ -1076,14 +1397,46 @@ def get_statistics():
 # INTERFACE TELEGRAM
 # ============================================================
 
-def crypto_keyboard():
+def main_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "🤖 Analyse IA",
+                callback_data="analyse_menu",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "📊 Graphique en direct",
+                callback_data="chart_menu",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "Statistiques",
+                callback_data="stats",
+            ),
+            InlineKeyboardButton(
+                "Réinitialiser",
+                callback_data="reset",
+            ),
+        ],
+    ])
+
+
+def crypto_keyboard(mode="prediction"):
     buttons = []
+
+    prefix = (
+        "coin:" if mode == "prediction"
+        else "chart_coin:"
+    )
 
     for i in range(0, len(CRYPTO), 2):
         row = [
             InlineKeyboardButton(
                 CRYPTO[i],
-                callback_data=f"coin:{CRYPTO[i]}",
+                callback_data=f"{prefix}{CRYPTO[i]}",
             )
         ]
 
@@ -1091,7 +1444,7 @@ def crypto_keyboard():
             row.append(
                 InlineKeyboardButton(
                     CRYPTO[i + 1],
-                    callback_data=f"coin:{CRYPTO[i + 1]}",
+                    callback_data=f"{prefix}{CRYPTO[i + 1]}",
                 )
             )
 
@@ -1099,13 +1452,9 @@ def crypto_keyboard():
 
     buttons.append([
         InlineKeyboardButton(
-            "Statistiques",
-            callback_data="stats",
-        ),
-        InlineKeyboardButton(
-            "Réinitialiser",
-            callback_data="reset",
-        ),
+            "Retour au menu",
+            callback_data="menu",
+        )
     ])
 
     return InlineKeyboardMarkup(buttons)
@@ -1125,7 +1474,7 @@ def duration_keyboard(symbol):
     buttons.append([
         InlineKeyboardButton(
             "Retour",
-            callback_data="menu",
+            callback_data="analyse_menu",
         )
     ])
 
@@ -1137,6 +1486,12 @@ def panel_keyboard():
         [
             InlineKeyboardButton(
                 "Nouvelle analyse",
+                callback_data="analyse_menu",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "Menu principal",
                 callback_data="menu",
             )
         ],
@@ -1157,20 +1512,14 @@ def panel_keyboard():
 # COMMANDES TELEGRAM
 # ============================================================
 
-async def start(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def start(update, context):
     await update.message.reply_text(
-        "Choisis une cryptomonnaie :",
-        reply_markup=crypto_keyboard(),
+        "Bienvenue ! Choisis une fonctionnalité :",
+        reply_markup=main_keyboard(),
     )
 
 
-async def show_stats(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def show_stats(update, context):
     query = update.callback_query
 
     total, correct, pending, accuracy = get_statistics()
@@ -1189,10 +1538,7 @@ async def show_stats(
     )
 
 
-async def reset_memory(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def reset_memory(update, context):
     query = update.callback_query
 
     with db_connection() as db:
@@ -1211,8 +1557,8 @@ async def reset_memory(
 # ============================================================
 
 async def show_prediction(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
+    update,
+    context,
     symbol,
     duration,
 ):
@@ -1230,8 +1576,6 @@ async def show_prediction(
         probability = result["probability"]
         agreement = result["agreement"]
 
-        # Une zone intermédiaire évite de présenter
-        # une faible différence comme une direction certaine.
         if probability >= 0.55 and agreement >= 0.75:
             arrow = "⬆️"
 
@@ -1250,7 +1594,6 @@ async def show_prediction(
             due_open=result["due_open"],
         )
 
-        # Flèche seule, sans texte supplémentaire.
         await query.message.reply_text(
             arrow,
             reply_markup=panel_keyboard(),
@@ -1267,9 +1610,7 @@ async def show_prediction(
         )
 
     except Exception:
-        logger.exception(
-            "Erreur de prédiction"
-        )
+        logger.exception("Erreur de prédiction")
 
         await query.message.reply_text(
             "Impossible de réaliser l'analyse pour le moment.\n"
@@ -1282,19 +1623,100 @@ async def show_prediction(
 # CALLBACKS
 # ============================================================
 
-async def callbacks(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def callbacks(update, context):
     query = update.callback_query
     data = query.data
 
+    # Menu principal.
     if data == "menu":
         await query.answer()
 
         await query.edit_message_text(
-            "Choisis une cryptomonnaie :",
-            reply_markup=crypto_keyboard(),
+            "Choisis une fonctionnalité :",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    # Menu de sélection pour l'IA.
+    if data == "analyse_menu":
+        await query.answer()
+
+        await query.edit_message_text(
+            "Choisis une cryptomonnaie pour l'analyse IA :",
+            reply_markup=crypto_keyboard("prediction"),
+        )
+        return
+
+    # Menu de sélection du graphique.
+    if data == "chart_menu":
+        await query.answer()
+
+        await query.edit_message_text(
+            "📊 Choisis la crypto dont tu veux voir "
+            "le graphique en direct :",
+            reply_markup=crypto_keyboard("chart"),
+        )
+        return
+
+    # Sélection d'une crypto pour le graphique.
+    if data.startswith("chart_coin:"):
+        symbol = data.split(":", 1)[1]
+
+        if symbol not in CRYPTO:
+            await query.answer("Crypto invalide.")
+            return
+
+        await start_live_chart(
+            update,
+            context,
+            symbol,
+        )
+        return
+
+    # Changer de crypto depuis le graphique.
+    if data == "chart_change":
+        chat_id = query.message.chat_id
+
+        await stop_chart_task(
+            chat_id,
+            context.application,
+        )
+
+        await query.answer()
+
+        await query.edit_message_caption(
+            caption="📊 Choisis une autre cryptomonnaie :",
+            reply_markup=crypto_keyboard("chart"),
+        )
+        return
+
+    # Arrêter l'actualisation.
+    if data == "chart_stop":
+        chat_id = query.message.chat_id
+
+        await stop_chart_task(
+            chat_id,
+            context.application,
+        )
+
+        await query.answer("Actualisation arrêtée.")
+
+        await query.edit_message_caption(
+            caption="⏹ Graphique arrêté.",
+            reply_markup=InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton(
+                        "📊 Choisir une autre crypto",
+                        callback_data="chart_change",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "Menu principal",
+                        callback_data="menu",
+                    )
+                ],
+            ]),
         )
         return
 
@@ -1308,6 +1730,7 @@ async def callbacks(
         await reset_memory(update, context)
         return
 
+    # Sélection crypto pour prédiction.
     if data.startswith("coin:"):
         await query.answer()
 
@@ -1322,13 +1745,12 @@ async def callbacks(
         )
         return
 
+    # Sélection de durée.
     if data.startswith("dur:"):
         parts = data.split(":", 2)
 
         if len(parts) != 3:
-            await query.answer(
-                "Choix invalide."
-            )
+            await query.answer("Choix invalide.")
             return
 
         symbol = parts[1]
@@ -1338,9 +1760,7 @@ async def callbacks(
             symbol not in CRYPTO
             or duration not in DURATIONS
         ):
-            await query.answer(
-                "Choix invalide."
-            )
+            await query.answer("Choix invalide.")
             return
 
         await show_prediction(
@@ -1355,10 +1775,7 @@ async def callbacks(
 # COMMANDES SUPPLÉMENTAIRES
 # ============================================================
 
-async def stats_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def stats_command(update, context):
     total, correct, pending, accuracy = get_statistics()
 
     await update.message.reply_text(
@@ -1371,10 +1788,7 @@ async def stats_command(
     )
 
 
-async def help_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def help_command(update, context):
     await update.message.reply_text(
         "/start : ouvrir le menu\n"
         "/stats : voir les statistiques\n"
@@ -1389,6 +1803,8 @@ async def help_command(
 # ============================================================
 
 async def post_init(application):
+    application.bot_data["chart_tasks"] = {}
+
     application.bot_data["verification_task"] = (
         application.create_task(
             verification_loop(application)
@@ -1397,16 +1813,29 @@ async def post_init(application):
 
 
 async def post_shutdown(application):
-    task = application.bot_data.get(
+    verification_task = application.bot_data.get(
         "verification_task"
     )
 
-    if task:
-        task.cancel()
+    if verification_task:
+        verification_task.cancel()
 
         try:
-            await task
+            await verification_task
+        except asyncio.CancelledError:
+            pass
 
+    chart_tasks = application.bot_data.get(
+        "chart_tasks",
+        {},
+    )
+
+    for task in list(chart_tasks.values()):
+        task.cancel()
+
+    for task in list(chart_tasks.values()):
+        try:
+            await task
         except asyncio.CancelledError:
             pass
 
@@ -1443,9 +1872,7 @@ def main():
         CallbackQueryHandler(callbacks)
     )
 
-    logger.info(
-        "Bot d'analyse démarré."
-    )
+    logger.info("Bot d'analyse démarré.")
 
     application.run_polling()
 
