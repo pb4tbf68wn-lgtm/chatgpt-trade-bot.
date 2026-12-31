@@ -42,7 +42,7 @@ TOKEN = os.getenv("TOKEN")
 BINANCE_URL = "https://api.binance.com/api/v3/klines"
 DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
 
-LABEL_VERSION = 8
+LABEL_VERSION = 9
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -71,17 +71,18 @@ DURATIONS = {
     "7 jours": ("1h", 168),
 }
 
+# Seuils un peu plus souples pour éviter les crashes
 MIN_MOVE = {
-    "1m": 0.20,
-    "5m": 0.35,
-    "15m": 0.50,
-    "30m": 0.70,
-    "1h": 0.90,
-    "2h": 1.20,
-    "4h": 1.60,
-    "12h": 2.20,
-    "24h": 3.00,
-    "7 jours": 6.00,
+    "1m": 0.12,
+    "5m": 0.20,
+    "15m": 0.30,
+    "30m": 0.40,
+    "1h": 0.55,
+    "2h": 0.75,
+    "4h": 1.00,
+    "12h": 1.50,
+    "24h": 2.00,
+    "7 jours": 4.00,
 }
 
 INTERVAL_MS = {
@@ -105,12 +106,11 @@ FEATURE_COLUMNS = [
     "volume_ratio",
     "momentum_10", "momentum_20", "momentum_50",
     "slope_10", "slope_20", "slope_50",
-    "curvature_20", "acceleration",
+    "curvature_20",
     "dist_high_20", "dist_low_20",
     "higher_highs", "lower_lows",
     "price_position_range",
     "regime_score", "trend_strength",
-    "swing_high", "swing_low",
 ]
 
 
@@ -252,7 +252,7 @@ def get_candles(symbol, interval, limit=1000):
     response.raise_for_status()
     data = response.json()
 
-    if not isinstance(data, list) or len(data) < 150:
+    if not isinstance(data, list) or len(data) < 120:
         raise ValueError("Pas assez de données disponibles.")
 
     columns = [
@@ -269,14 +269,14 @@ def get_candles(symbol, interval, limit=1000):
     now_ms = int(time.time() * 1000)
     df = df[df["close_time"] < now_ms].copy()
 
-    if len(df) < 150:
+    if len(df) < 120:
         raise ValueError("Historique insuffisant après filtrage.")
 
     return df.reset_index(drop=True)
 
 
 # ============================================================
-# INDICATEURS + ANALYSE PRÉCISE DE LA COURBE
+# INDICATEURS
 # ============================================================
 
 def calculate_rsi(close, period=14):
@@ -305,21 +305,18 @@ def build_features(df):
     low = data["low"]
     volume = data["volume"]
 
-    # Returns
     data["return_1"] = close.pct_change(1)
     data["return_3"] = close.pct_change(3)
     data["return_5"] = close.pct_change(5)
     data["return_12"] = close.pct_change(12)
     data["return_24"] = close.pct_change(24)
 
-    # EMA gaps
     for period in [9, 20, 50, 100]:
         ema = close.ewm(span=period, adjust=False).mean()
         data[f"ema_gap_{period}"] = close / ema - 1
 
     data["rsi"] = calculate_rsi(close)
 
-    # MACD
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
     macd = ema12 - ema26
@@ -328,7 +325,6 @@ def build_features(df):
     data["macd_signal"] = macd_signal / close
     data["macd_hist"] = (macd - macd_signal) / close
 
-    # Bollinger
     middle = close.rolling(20).mean()
     std = close.rolling(20).std()
     upper = middle + 2 * std
@@ -337,7 +333,6 @@ def build_features(df):
     data["bb_position"] = (close - lower) / width
     data["bb_width"] = width / middle
 
-    # ATR
     prev_close = close.shift(1)
     tr = pd.concat([
         high - low,
@@ -347,19 +342,16 @@ def build_features(df):
     atr = tr.rolling(14).mean()
     data["atr_ratio"] = atr / close
 
-    # Volatility & volume
     returns = close.pct_change()
     data["volatility_10"] = returns.rolling(10).std()
     data["volatility_20"] = returns.rolling(20).std()
     avg_vol = volume.rolling(20).mean()
     data["volume_ratio"] = volume / avg_vol.replace(0, np.nan)
 
-    # Momentum
     data["momentum_10"] = close / close.shift(10) - 1
     data["momentum_20"] = close / close.shift(20) - 1
     data["momentum_50"] = close / close.shift(50) - 1
 
-    # Analyse précise de la courbe
     data["slope_10"] = close.rolling(10).apply(
         lambda x: linear_slope(pd.Series(x), 10), raw=False
     )
@@ -370,7 +362,6 @@ def build_features(df):
         lambda x: linear_slope(pd.Series(x), 50), raw=False
     )
     data["curvature_20"] = data["slope_10"] - data["slope_20"]
-    data["acceleration"] = data["curvature_20"].diff(5)
 
     high_20 = high.rolling(20).max()
     low_20 = low.rolling(20).min()
@@ -381,11 +372,6 @@ def build_features(df):
     data["higher_highs"] = (high > high.shift(1)).rolling(10).mean()
     data["lower_lows"] = (low < low.shift(1)).rolling(10).mean()
 
-    # Swing detection simple
-    data["swing_high"] = ((high > high.shift(1)) & (high > high.shift(-1))).astype(float).rolling(10).mean()
-    data["swing_low"] = ((low < low.shift(1)) & (low < low.shift(-1))).astype(float).rolling(10).mean()
-
-    # Régime + force de tendance
     ema20 = close.ewm(span=20, adjust=False).mean()
     ema50 = close.ewm(span=50, adjust=False).mean()
     data["regime_score"] = np.where(
@@ -410,7 +396,7 @@ def build_dataset(df, horizon, duration):
     complete = features["future_close"].notna()
 
     move_pct = (features["future_close"] / close - 1) * 100
-    min_move = MIN_MOVE.get(duration, 0.5)
+    min_move = MIN_MOVE.get(duration, 0.4)
 
     features["target"] = np.where(
         move_pct > min_move, 1.0,
@@ -436,31 +422,31 @@ def create_models():
             LogisticRegression(
                 max_iter=1000,
                 class_weight="balanced",
-                C=1.2,
+                C=1.0,
                 random_state=42,
             ),
         ),
         "random_forest": RandomForestClassifier(
-            n_estimators=700,
-            max_depth=18,
-            min_samples_leaf=2,
+            n_estimators=400,
+            max_depth=12,
+            min_samples_leaf=3,
             class_weight="balanced",
             random_state=42,
             n_jobs=-1,
         ),
         "extra_trees": ExtraTreesClassifier(
-            n_estimators=700,
-            max_depth=18,
-            min_samples_leaf=2,
+            n_estimators=400,
+            max_depth=12,
+            min_samples_leaf=3,
             class_weight="balanced",
             random_state=42,
             n_jobs=-1,
         ),
         "gradient_boosting": HistGradientBoostingClassifier(
-            max_iter=400,
-            learning_rate=0.02,
-            max_leaf_nodes=40,
-            l2_regularization=0.1,
+            max_iter=250,
+            learning_rate=0.04,
+            max_leaf_nodes=25,
+            l2_regularization=0.3,
             random_state=42,
         ),
     }
@@ -497,14 +483,14 @@ def train_and_predict(symbol, duration):
 
     X, y, _ = build_dataset(df, horizon, duration)
 
-    if len(X) < 160:
-        raise ValueError("Historique insuffisant pour entraîner les modèles.")
+    if len(X) < 80:
+        raise ValueError(f"Pas assez de données après filtrage ({len(X)}).")
     if y.nunique() < 2:
-        raise ValueError("Pas assez de mouvements significatifs dans les données.")
+        raise ValueError("Pas assez de mouvements significatifs dans les deux sens.")
 
-    split = int(len(X) * 0.80)
-    train_end = max(split - horizon, int(len(X) * 0.5))
-    if train_end < 70 or len(X) - split < 12:
+    split = int(len(X) * 0.75)
+    train_end = max(split - max(horizon, 5), int(len(X) * 0.45))
+    if train_end < 40 or len(X) - split < 8:
         raise ValueError("Pas assez de données pour valider le modèle.")
 
     X_train, y_train = X.iloc[:train_end], y.iloc[:train_end]
@@ -628,7 +614,7 @@ def verify_pending_observations():
             entry_price = float(row["entry_price"])
             actual_price = float(candles[-1][4])
             move_pct = (actual_price / entry_price - 1) * 100
-            min_move = MIN_MOVE.get(row["duration"], 0.5)
+            min_move = MIN_MOVE.get(row["duration"], 0.4)
 
             if move_pct > min_move:
                 actual_direction = 1
@@ -695,7 +681,7 @@ def get_statistics():
 
 
 # ============================================================
-# INTERFACE TELEGRAM (inchangée)
+# INTERFACE TELEGRAM
 # ============================================================
 
 def main_keyboard():
@@ -781,9 +767,7 @@ async def show_prediction(update, context, symbol, duration):
     try:
         result = await asyncio.to_thread(train_and_predict, symbol, duration)
         probability = result["probability"]
-        agreement = result["agreement"]
 
-        # Décision finale
         arrow = "⬆️" if probability >= 0.5 else "⬇️"
 
         save_prediction(
@@ -798,12 +782,12 @@ async def show_prediction(update, context, symbol, duration):
         await query.message.reply_text(arrow, reply_markup=panel_keyboard())
 
         logger.info(
-            "%s %s | proba %.4f | accord %.2f | val %.2f",
-            symbol, duration, probability, agreement, result["accuracy"],
+            "%s %s | proba %.4f | accord %.2f",
+            symbol, duration, probability, result["agreement"],
         )
 
-    except Exception:
-        logger.exception("Erreur de prédiction")
+    except Exception as e:
+        logger.exception("Erreur de prédiction : %s", e)
         await query.message.reply_text(
             "Impossible de réaliser l'analyse pour le moment.\nRéessaie dans quelques instants.",
             reply_markup=panel_keyboard(),
