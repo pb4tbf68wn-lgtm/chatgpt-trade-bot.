@@ -1,8 +1,8 @@
 
 
 import os
-import json
 import time
+import json
 import sqlite3
 import logging
 import asyncio
@@ -22,7 +22,11 @@ from sklearn.ensemble import (
 )
 from sklearn.metrics import accuracy_score, brier_score_loss
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -30,343 +34,428 @@ from telegram.ext import (
     ContextTypes,
 )
 
-
-# ============================================================
+# ==========================================================
 # CONFIGURATION
-# ============================================================
+# ==========================================================
 
-TOKEN = os.getenv("TOKEN")
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TOKEN")
 
-BINANCE_URL = "https://api.binance.com/api/v3/klines"
+if not TOKEN:
+    raise RuntimeError("Variable TELEGRAM_BOT_TOKEN manquante.")
 
-DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
+BINANCE_URL = "https://api.binance.com"
+DB_PATH = os.getenv("DB_PATH", "crypto_ai_memory.sqlite3")
+
+CANDLES_LIMIT = 1000
+MIN_TRAINING_ROWS = 120
+REQUEST_TIMEOUT = 15
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
     level=logging.INFO,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("CRYPTO_AI_PRO")
+
+# ==========================================================
+# CRYPTO LIST
+# ==========================================================
 
 CRYPTO = [
+    # Principales
     "BTC", "ETH", "BNB", "SOL", "XRP",
     "ADA", "DOGE", "TRX", "AVAX", "LINK",
     "DOT", "LTC", "BCH", "XLM", "UNI",
     "TON", "SUI", "HBAR", "ETC", "NEAR",
+
+    # Altcoins
+    "ATOM", "APT", "ARB", "OP", "INJ",
+    "FIL", "ICP", "SEI", "TIA", "ALGO",
+    "VET", "AAVE", "CRV", "GRT", "RUNE",
+    "LDO", "JUP", "ENA", "ONDO",
+
+    # Memecoins
+    "SHIB", "PEPE", "BONK", "FLOKI", "WIF",
+
+    # Stablecoins : affichées séparément dans la liste
+    "USDC", "FDUSD", "TUSD", "DAI",
 ]
 
-# Durée choisie : intervalle Binance utilisé + nombre de bougies
 DURATIONS = {
-    "1m": ("1m", 1),
-    "5m": ("5m", 1),
-    "15m": ("15m", 1),
-    "30m": ("30m", 1),
-    "1h": ("1h", 1),
-    "2h": ("2h", 1),
-    "4h": ("4h", 1),
-    "12h": ("12h", 1),
-    "24h": ("1h", 24),
-    "7 jours": ("1d", 7),
+    "1m": {"interval": "1m", "horizon": 1},
+    "5m": {"interval": "5m", "horizon": 1},
+    "15m": {"interval": "15m", "horizon": 1},
+    "30m": {"interval": "30m", "horizon": 1},
+    "1h": {"interval": "1h", "horizon": 1},
+    "2h": {"interval": "2h", "horizon": 1},
+    "4h": {"interval": "4h", "horizon": 1},
+    "12h": {"interval": "12h", "horizon": 1},
+    "24h": {"interval": "1d", "horizon": 1},
+    "7 jours": {"interval": "1d", "horizon": 7},
 }
 
-INTERVAL_MS = {
-    "1m": 60_000,
-    "5m": 300_000,
-    "15m": 900_000,
-    "30m": 1_800_000,
-    "1h": 3_600_000,
-    "2h": 7_200_000,
-    "4h": 14_400_000,
-    "12h": 43_200_000,
-    "1d": 86_400_000,
-}
+DEFAULT_CRYPTO = "BTC"
+DEFAULT_DURATION = "15m"
 
-FEATURE_COLUMNS = [
-    "return_1",
-    "return_3",
-    "return_5",
-    "return_12",
-    "return_24",
-    "ema_gap_9",
-    "ema_gap_20",
-    "ema_gap_50",
-    "ema_gap_100",
-    "rsi",
-    "macd",
-    "macd_signal",
-    "macd_hist",
-    "bb_position",
-    "bb_width",
-    "atr_ratio",
-    "volatility_10",
-    "volatility_20",
-    "volume_ratio",
-    "momentum_10",
-    "momentum_20",
-    "momentum_50",
-]
-
-
-# ============================================================
+# ==========================================================
 # DATABASE
-# ============================================================
+# ==========================================================
 
 def db_connection():
-    connection = sqlite3.connect(DB_PATH, timeout=30)
+    connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     return connection
 
 
 def init_database():
-    with db_connection() as db:
-        db.execute("""
+    with db_connection() as conn:
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS predictions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                symbol TEXT NOT NULL,
-                duration TEXT NOT NULL,
-                entry_price REAL NOT NULL,
-                probability REAL NOT NULL,
-                features_json TEXT NOT NULL,
-                due_open INTEGER NOT NULL,
-                status TEXT DEFAULT 'pending',
-                actual_price REAL,
-                actual_direction INTEGER,
-                created_at INTEGER NOT NULL,
-                verified_at INTEGER
+                user_id INTEGER,
+                symbol TEXT,
+                duration TEXT,
+                prediction TEXT,
+                probability REAL,
+                reference_price REAL,
+                created_at INTEGER,
+                verified INTEGER DEFAULT 0,
+                actual_direction TEXT
             )
         """)
 
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS model_history (
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS observations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                symbol TEXT NOT NULL,
-                duration TEXT NOT NULL,
-                accuracy REAL,
-                brier REAL,
-                sample_size INTEGER,
-                created_at INTEGER NOT NULL
+                symbol TEXT,
+                duration TEXT,
+                features TEXT,
+                target INTEGER,
+                created_at INTEGER
             )
         """)
 
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_pending
-            ON predictions(status, due_open)
-        """)
-
-        db.commit()
+        conn.commit()
 
 
 def save_prediction(
+    user_id,
     symbol,
     duration,
-    entry_price,
+    prediction,
     probability,
-    features,
-    due_open,
+    price,
 ):
-    with db_connection() as db:
-        db.execute("""
+    with db_connection() as conn:
+        conn.execute("""
             INSERT INTO predictions (
-                symbol,
-                duration,
-                entry_price,
-                probability,
-                features_json,
-                due_open,
-                status,
-                created_at
+                user_id, symbol, duration, prediction,
+                probability, reference_price, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (
+            user_id,
             symbol,
             duration,
-            float(entry_price),
+            prediction,
             float(probability),
-            json.dumps(features),
-            int(due_open),
+            float(price),
             int(time.time()),
         ))
+        conn.commit()
 
-        db.commit()
+
+def save_observations(symbol, duration, X, y):
+    now = int(time.time())
+
+    with db_connection() as conn:
+        for features, target in zip(X, y):
+            conn.execute("""
+                INSERT INTO observations (
+                    symbol, duration, features, target, created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                symbol,
+                duration,
+                json.dumps(
+                    [float(v) for v in features],
+                    allow_nan=False,
+                ),
+                int(target),
+                now,
+            ))
+
+        conn.commit()
 
 
-def get_verified_examples(symbol, duration):
-    with db_connection() as db:
-        rows = db.execute("""
-            SELECT features_json, actual_direction
-            FROM predictions
-            WHERE symbol = ?
-            AND duration = ?
-            AND status = 'verified'
-            AND actual_direction IS NOT NULL
-            ORDER BY verified_at DESC
-            LIMIT 2000
+def get_saved_observations(symbol, duration):
+    with db_connection() as conn:
+        rows = conn.execute("""
+            SELECT features, target
+            FROM observations
+            WHERE symbol = ? AND duration = ?
+            ORDER BY id DESC
+            LIMIT 3000
         """, (symbol, duration)).fetchall()
 
-    examples = []
+    if not rows:
+        return None, None
+
+    X = []
+    y = []
 
     for row in rows:
         try:
-            features = json.loads(row["features_json"])
+            values = json.loads(row["features"])
 
-            if len(features) != len(FEATURE_COLUMNS):
+            if len(values) != len(FEATURE_NAMES):
                 continue
 
-            examples.append((
-                features,
-                int(row["actual_direction"]),
-            ))
+            if not np.all(np.isfinite(values)):
+                continue
 
-        except Exception:
+            X.append(values)
+            y.append(int(row["target"]))
+
+        except (ValueError, TypeError):
             continue
 
-    return examples
+    if not X:
+        return None, None
+
+    return np.asarray(X), np.asarray(y)
 
 
-def save_model_history(symbol, duration, accuracy, brier, sample_size):
-    with db_connection() as db:
-        db.execute("""
-            INSERT INTO model_history (
-                symbol,
-                duration,
-                accuracy,
-                brier,
-                sample_size,
-                created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            symbol,
-            duration,
-            float(accuracy),
-            float(brier),
-            int(sample_size),
-            int(time.time()),
-        ))
+def get_statistics(user_id):
+    with db_connection() as conn:
+        total = conn.execute("""
+            SELECT COUNT(*) AS n
+            FROM predictions
+            WHERE user_id = ?
+        """, (user_id,)).fetchone()["n"]
 
-        db.commit()
+        verified = conn.execute("""
+            SELECT COUNT(*) AS n
+            FROM predictions
+            WHERE user_id = ? AND verified = 1
+        """, (user_id,)).fetchone()["n"]
+
+        correct = conn.execute("""
+            SELECT COUNT(*) AS n
+            FROM predictions
+            WHERE user_id = ?
+            AND verified = 1
+            AND prediction = actual_direction
+        """, (user_id,)).fetchone()["n"]
+
+    accuracy = (correct / verified * 100) if verified else 0
+
+    return total, verified, correct, accuracy
 
 
-# ============================================================
-# BINANCE DATA
-# ============================================================
+# ==========================================================
+# BINANCE MARKET DATA
+# ==========================================================
 
-def get_candles(symbol, interval, limit=1000):
+_symbol_cache = None
+_symbol_cache_time = 0
+
+
+def get_available_symbols():
+    global _symbol_cache, _symbol_cache_time
+
+    if _symbol_cache and time.time() - _symbol_cache_time < 3600:
+        return _symbol_cache
+
     response = requests.get(
-        BINANCE_URL,
+        f"{BINANCE_URL}/api/v3/exchangeInfo",
+        timeout=REQUEST_TIMEOUT,
+    )
+    response.raise_for_status()
+
+    data = response.json()
+
+    available = set()
+
+    for item in data.get("symbols", []):
+        if (
+            item.get("status") == "TRADING"
+            and item.get("quoteAsset") == "USDT"
+            and item.get("isSpotTradingAllowed", True)
+        ):
+            available.add(item["symbol"])
+
+    _symbol_cache = available
+    _symbol_cache_time = time.time()
+
+    return available
+
+
+def get_candles(symbol, interval):
+    pair = symbol + "USDT"
+
+    available = get_available_symbols()
+
+    if pair not in available:
+        raise ValueError(
+            f"La paire {pair} n'est pas disponible "
+            "sur Binance Spot."
+        )
+
+    response = requests.get(
+        f"{BINANCE_URL}/api/v3/klines",
         params={
-            "symbol": symbol + "USDT",
+            "symbol": pair,
             "interval": interval,
-            "limit": limit,
+            "limit": CANDLES_LIMIT,
         },
-        timeout=20,
+        timeout=REQUEST_TIMEOUT,
     )
 
     response.raise_for_status()
+
     data = response.json()
 
-    if not isinstance(data, list) or len(data) < 150:
+    if not isinstance(data, list) or len(data) < 100:
         raise ValueError("Pas assez de données disponibles.")
 
     columns = [
-        "open_time", "open", "high", "low", "close",
-        "volume", "close_time", "quote_volume",
-        "trades", "taker_buy_base", "taker_buy_quote", "ignore",
+        "open_time",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "close_time",
+        "quote_volume",
+        "trades",
+        "taker_buy_base",
+        "taker_buy_quote",
+        "ignore",
     ]
 
     df = pd.DataFrame(data, columns=columns)
 
     numeric_columns = [
-        "open", "high", "low", "close", "volume"
+        "open", "high", "low", "close",
+        "volume", "quote_volume", "trades",
     ]
 
     for column in numeric_columns:
-        df[column] = pd.to_numeric(df[column], errors="coerce")
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce",
+        )
 
-    df["open_time"] = pd.to_numeric(
-        df["open_time"], errors="coerce"
+    df["open_time"] = pd.to_datetime(
+        df["open_time"],
+        unit="ms",
+        utc=True,
     )
 
-    df["close_time"] = pd.to_numeric(
-        df["close_time"], errors="coerce"
+    df["close_time"] = pd.to_datetime(
+        df["close_time"],
+        unit="ms",
+        utc=True,
     )
+
+    # Exclusion de la bougie qui n'est pas encore terminée.
+    now = pd.Timestamp.now(tz="UTC")
+    df = df[df["close_time"] < now]
 
     df = df.dropna().reset_index(drop=True)
 
-    # On retire la bougie qui n'est pas encore terminée.
-    now_ms = int(time.time() * 1000)
-    df = df[df["close_time"] < now_ms].copy()
-
-    if len(df) < 150:
+    if len(df) < 100:
         raise ValueError("Historique insuffisant.")
 
-    return df.reset_index(drop=True)
+    return df
 
 
-# ============================================================
-# INDICATEURS TECHNIQUES
-# ============================================================
+# ==========================================================
+# TECHNICAL INDICATORS
+# ==========================================================
 
-def calculate_rsi(close, period=14):
-    delta = close.diff()
+FEATURE_NAMES = [
+    "return_1",
+    "return_3",
+    "return_5",
+    "return_10",
+    "ema_gap_9",
+    "ema_gap_21",
+    "ema_gap_50",
+    "rsi",
+    "macd",
+    "macd_signal_gap",
+    "bollinger_position",
+    "bollinger_width",
+    "atr_percent",
+    "volatility",
+    "volume_ratio",
+    "momentum",
+]
 
-    gains = delta.clip(lower=0)
-    losses = -delta.clip(upper=0)
 
-    avg_gain = gains.ewm(
+def calculate_rsi(series, period=14):
+    delta = series.diff()
+
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(
         alpha=1 / period,
         adjust=False,
     ).mean()
 
-    avg_loss = losses.ewm(
+    avg_loss = loss.ewm(
         alpha=1 / period,
         adjust=False,
     ).mean()
 
     rs = avg_gain / avg_loss.replace(0, np.nan)
 
-    return 100 - (100 / (1 + rs))
+    rsi = 100 - (100 / (1 + rs))
+
+    return rsi.fillna(50)
 
 
-def build_features(df):
-    data = df.copy()
+def calculate_features(df):
+    close = df["close"]
+    high = df["high"]
+    low = df["low"]
+    volume = df["volume"]
 
-    close = data["close"]
-    high = data["high"]
-    low = data["low"]
-    volume = data["volume"]
+    features = pd.DataFrame(index=df.index)
 
-    # Rendements
-    data["return_1"] = close.pct_change(1)
-    data["return_3"] = close.pct_change(3)
-    data["return_5"] = close.pct_change(5)
-    data["return_12"] = close.pct_change(12)
-    data["return_24"] = close.pct_change(24)
+    features["return_1"] = close.pct_change(1)
+    features["return_3"] = close.pct_change(3)
+    features["return_5"] = close.pct_change(5)
+    features["return_10"] = close.pct_change(10)
 
-    # Moyennes mobiles exponentielles
-    for period in [9, 20, 50, 100]:
-        ema = close.ewm(
-            span=period,
-            adjust=False,
-        ).mean()
+    ema9 = close.ewm(span=9, adjust=False).mean()
+    ema21 = close.ewm(span=21, adjust=False).mean()
+    ema50 = close.ewm(span=50, adjust=False).mean()
 
-        data[f"ema_gap_{period}"] = close / ema - 1
+    features["ema_gap_9"] = close / ema9 - 1
+    features["ema_gap_21"] = close / ema21 - 1
+    features["ema_gap_50"] = close / ema50 - 1
 
-    # RSI
-    data["rsi"] = calculate_rsi(close)
+    features["rsi"] = calculate_rsi(close) / 100
 
-    # MACD
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
 
     macd = ema12 - ema26
-    macd_signal = macd.ewm(span=9, adjust=False).mean()
+    macd_signal = macd.ewm(
+        span=9,
+        adjust=False,
+    ).mean()
 
-    data["macd"] = macd / close
-    data["macd_signal"] = macd_signal / close
-    data["macd_hist"] = (macd - macd_signal) / close
+    features["macd"] = macd / close
+    features["macd_signal_gap"] = (
+        macd - macd_signal
+    ) / close
 
-    # Bandes de Bollinger
     middle = close.rolling(20).mean()
     std = close.rolling(20).std()
 
@@ -375,402 +464,360 @@ def build_features(df):
 
     width = (upper - lower).replace(0, np.nan)
 
-    data["bb_position"] = (close - lower) / width
-    data["bb_width"] = width / middle
+    features["bollinger_position"] = (
+        (close - lower) / width
+    )
 
-    # ATR
+    features["bollinger_width"] = width / middle
+
     previous_close = close.shift(1)
 
-    true_range = pd.concat([
+    tr = pd.concat([
         high - low,
         (high - previous_close).abs(),
         (low - previous_close).abs(),
     ], axis=1).max(axis=1)
 
-    atr = true_range.rolling(14).mean()
+    atr = tr.rolling(14).mean()
 
-    data["atr_ratio"] = atr / close
+    features["atr_percent"] = atr / close
 
-    # Volatilité
-    returns = close.pct_change()
+    features["volatility"] = (
+        close.pct_change()
+        .rolling(20)
+        .std()
+    )
 
-    data["volatility_10"] = returns.rolling(10).std()
-    data["volatility_20"] = returns.rolling(20).std()
-
-    # Volume relatif
     average_volume = volume.rolling(20).mean()
 
-    data["volume_ratio"] = (
+    features["volume_ratio"] = (
         volume / average_volume.replace(0, np.nan)
     )
 
-    # Momentum
-    data["momentum_10"] = close / close.shift(10) - 1
-    data["momentum_20"] = close / close.shift(20) - 1
-    data["momentum_50"] = close / close.shift(50) - 1
+    features["momentum"] = close / close.shift(14) - 1
 
-    data = data.replace(
+    features = features.replace(
         [np.inf, -np.inf],
         np.nan,
     )
 
-    return data
+    return features
 
 
-# ============================================================
-# DATASET ET APPRENTISSAGE
-# ============================================================
+# ==========================================================
+# TRAINING DATASET
+# ==========================================================
 
-def build_dataset(df, horizon):
-    features = build_features(df)
+def build_dataset(df, duration):
+    config = DURATIONS[duration]
 
-    future_close = features["close"].shift(-horizon)
+    horizon = config["horizon"]
 
-    features["target"] = np.where(
-        future_close.notna(),
-        (future_close > features["close"]).astype(float),
-        np.nan,
+    features = calculate_features(df)
+
+    future_close = df["close"].shift(-horizon)
+
+    target = (future_close > df["close"]).astype(int)
+
+    valid = (
+        features.notna().all(axis=1)
+        & future_close.notna()
     )
 
-    features = features.dropna(
-        subset=FEATURE_COLUMNS + ["target"]
-    ).reset_index(drop=True)
+    X = features.loc[valid].copy()
+    y = target.loc[valid].copy()
 
-    X = features[FEATURE_COLUMNS].astype(float)
-    y = features["target"].astype(int)
+    if len(X) < MIN_TRAINING_ROWS:
+        raise ValueError("Pas assez de données pour entraîner.")
 
     return X, y, features
 
 
+# ==========================================================
+# MACHINE LEARNING MODELS
+# ==========================================================
+
 def create_models():
     return {
-        "logistic": make_pipeline(
+        "LogisticRegression": make_pipeline(
             StandardScaler(),
             LogisticRegression(
                 max_iter=1000,
                 class_weight="balanced",
-                random_state=42,
             ),
         ),
 
-        "random_forest": RandomForestClassifier(
-            n_estimators=250,
+        "RandomForest": RandomForestClassifier(
+            n_estimators=180,
             max_depth=8,
-            min_samples_leaf=5,
+            min_samples_leaf=4,
             class_weight="balanced",
             random_state=42,
             n_jobs=-1,
         ),
 
-        "extra_trees": ExtraTreesClassifier(
-            n_estimators=250,
+        "ExtraTrees": ExtraTreesClassifier(
+            n_estimators=180,
             max_depth=8,
-            min_samples_leaf=5,
+            min_samples_leaf=4,
             class_weight="balanced",
             random_state=42,
             n_jobs=-1,
         ),
 
-        "gradient_boosting": HistGradientBoostingClassifier(
-            max_iter=150,
-            learning_rate=0.05,
+        "HistGradientBoosting": HistGradientBoostingClassifier(
+            max_iter=120,
             max_leaf_nodes=15,
+            learning_rate=0.06,
             l2_regularization=1.0,
             random_state=42,
         ),
     }
 
 
-def calculate_market_regime(df):
-    close = df["close"]
+def train_models(X, y):
+    if len(np.unique(y)) < 2:
+        raise ValueError("Les données ne contiennent qu'une classe.")
 
-    ema20 = close.ewm(span=20, adjust=False).mean().iloc[-1]
-    ema50 = close.ewm(span=50, adjust=False).mean().iloc[-1]
+    split = int(len(X) * 0.8)
 
-    change = close.pct_change(20).iloc[-1]
+    if split < 50 or len(X) - split < 20:
+        raise ValueError("Historique insuffisant pour validation.")
 
-    if close.iloc[-1] > ema20 > ema50 and change > 0.002:
-        return "HAUSSIER"
-
-    if close.iloc[-1] < ema20 < ema50 and change < -0.002:
-        return "BAISSIER"
-
-    return "STABLE / INCERTAIN"
-
-
-def train_and_predict(symbol, duration):
-    interval, horizon = DURATIONS[duration]
-
-    df = get_candles(symbol, interval)
-
-    X, y, dataset = build_dataset(df, horizon)
-
-    if len(X) < 250:
-        raise ValueError("Historique insuffisant pour entraîner les modèles.")
-
-    # Séparation chronologique.
-    split = int(len(X) * 0.80)
-
-    # On retire les observations proches de la frontière
-    # pour limiter la contamination entre train et test.
-    train_end = split - horizon
-
-    if train_end < 150 or len(X) - split < 30:
-        raise ValueError("Pas assez de données pour valider le modèle.")
-
-    X_train = X.iloc[:train_end]
-    y_train = y.iloc[:train_end]
+    X_train = X.iloc[:split]
+    y_train = y.iloc[:split]
 
     X_test = X.iloc[split:]
     y_test = y.iloc[split:]
 
+    if len(np.unique(y_train)) < 2:
+        raise ValueError("Données d'entraînement insuffisantes.")
+
     models = create_models()
 
-    test_predictions = []
+    results = []
+    predictions = []
 
     for name, model in models.items():
-        model.fit(X_train, y_train)
-
-        probabilities = model.predict_proba(X_test)[:, 1]
-        test_predictions.append(probabilities)
-
-    # Validation de l'ensemble des modèles.
-    ensemble_test = np.mean(
-        np.array(test_predictions),
-        axis=0,
-    )
-
-    test_classes = (ensemble_test >= 0.5).astype(int)
-
-    accuracy = accuracy_score(y_test, test_classes)
-
-    brier = brier_score_loss(
-        y_test,
-        ensemble_test,
-    )
-
-    save_model_history(
-        symbol,
-        duration,
-        accuracy,
-        brier,
-        len(y_test),
-    )
-
-    # Réentraînement avec les données historiques disponibles.
-    X_final = X.copy()
-    y_final = y.copy()
-
-    # Ajout des exemples réellement vérifiés en mémoire.
-    memory = get_verified_examples(symbol, duration)
-
-    if memory:
-        memory_X = pd.DataFrame(
-            [item[0] for item in memory],
-            columns=FEATURE_COLUMNS,
-        )
-
-        memory_y = pd.Series(
-            [item[1] for item in memory],
-        )
-
-        X_final = pd.concat(
-            [X_final, memory_X],
-            ignore_index=True,
-        )
-
-        y_final = pd.concat(
-            [y_final, memory_y],
-            ignore_index=True,
-        )
-
-    # On garde une fenêtre raisonnable pour limiter
-    # l'influence excessive des observations très anciennes.
-    if len(X_final) > 5000:
-        X_final = X_final.iloc[-5000:]
-        y_final = y_final.iloc[-5000:]
-
-    latest_features = (
-        build_features(df)
-        .dropna(subset=FEATURE_COLUMNS)
-        .iloc[-1]
-    )
-
-    current_X = pd.DataFrame(
-        [latest_features[FEATURE_COLUMNS].to_dict()],
-        columns=FEATURE_COLUMNS,
-    ).astype(float)
-
-    current_predictions = []
-
-    for model in models.values():
-        model.fit(X_final, y_final)
-
-        probability = model.predict_proba(
-            current_X
-        )[0, 1]
-
-        current_predictions.append(float(probability))
-
-    probability = float(np.mean(current_predictions))
-
-    # Accord entre les modèles.
-    votes_up = sum(
-        p >= 0.5 for p in current_predictions
-    )
-
-    agreement = max(
-        votes_up,
-        len(current_predictions) - votes_up,
-    ) / len(current_predictions)
-
-    # Mesure indicative, pas une garantie.
-    regime = calculate_market_regime(df)
-
-    entry_price = float(df["close"].iloc[-1])
-    last_open = int(df["open_time"].iloc[-1])
-
-    due_open = (
-        last_open
-        + INTERVAL_MS[interval] * horizon
-    )
-
-    current_features = latest_features[
-        FEATURE_COLUMNS
-    ].to_dict()
-
-    return {
-        "probability": probability,
-        "accuracy": float(accuracy),
-        "brier": float(brier),
-        "agreement": float(agreement),
-        "regime": regime,
-        "price": entry_price,
-        "due_open": int(due_open),
-        "features": current_features,
-        "sample_size": len(X_test),
-    }
-
-
-# ============================================================
-# VÉRIFICATION AUTOMATIQUE DES PRÉDICTIONS
-# ============================================================
-
-def verify_pending_observations():
-    now_ms = int(time.time() * 1000)
-
-    with db_connection() as db:
-        rows = db.execute("""
-            SELECT *
-            FROM predictions
-            WHERE status = 'pending'
-            AND due_open <= ?
-            LIMIT 100
-        """, (now_ms,)).fetchall()
-
-    for row in rows:
         try:
-            interval, _ = DURATIONS[row["duration"]]
+            model.fit(X_train, y_train)
 
-            response = requests.get(
-                BINANCE_URL,
-                params={
-                    "symbol": row["symbol"] + "USDT",
-                    "interval": interval,
-                    "startTime": row["due_open"],
-                    "limit": 1,
-                },
-                timeout=15,
-            )
+            probabilities = model.predict_proba(X_test)
 
-            response.raise_for_status()
-            candles = response.json()
+            classes = list(model.classes_)
 
-            if not candles:
+            if 1 not in classes:
                 continue
 
-            candle = candles[0]
+            positive_index = classes.index(1)
 
-            if int(candle[0]) != int(row["due_open"]):
-                continue
+            probabilities_up = probabilities[:, positive_index]
 
-            close_time = int(candle[6])
+            predicted = (
+                probabilities_up >= 0.5
+            ).astype(int)
 
-            if close_time >= now_ms:
-                continue
-
-            actual_price = float(candle[4])
-            entry_price = float(row["entry_price"])
-
-            actual_direction = int(
-                actual_price > entry_price
+            accuracy = accuracy_score(
+                y_test,
+                predicted,
             )
 
-            with db_connection() as db:
-                db.execute("""
-                    UPDATE predictions
-                    SET status = 'verified',
-                        actual_price = ?,
-                        actual_direction = ?,
-                        verified_at = ?
-                    WHERE id = ?
-                    AND status = 'pending'
-                """, (
-                    actual_price,
-                    actual_direction,
-                    int(time.time()),
-                    row["id"],
-                ))
-
-                db.commit()
-
-            logger.info(
-                "Prédiction vérifiée : %s %s",
-                row["symbol"],
-                row["duration"],
+            brier = brier_score_loss(
+                y_test,
+                probabilities_up,
             )
+
+            results.append({
+                "name": name,
+                "accuracy": float(accuracy),
+                "brier": float(brier),
+            })
+
+            predictions.append(model)
 
         except Exception as error:
             logger.warning(
-                "Erreur de vérification : %s",
+                "Modèle %s ignoré : %s",
+                name,
                 error,
             )
 
+    if not predictions:
+        raise ValueError("Aucun modèle n'a pu être entraîné.")
 
-async def verification_loop(application):
-    while True:
-        try:
-            await asyncio.to_thread(
-                verify_pending_observations
-            )
-        except Exception:
-            logger.exception(
-                "Erreur dans la boucle de vérification"
-            )
+    # Réentraînement sur toutes les données disponibles.
+    final_models = []
 
-        await asyncio.sleep(60)
+    for model in predictions:
+        model.fit(X, y)
+        final_models.append(model)
+
+    return final_models, results
 
 
-# ============================================================
-# INTERFACE TELEGRAM
-# ============================================================
+def predict_direction(models, latest_features):
+    probabilities = []
+
+    for model in models:
+        result = model.predict_proba(
+            latest_features
+        )[0]
+
+        classes = list(model.classes_)
+
+        if 1 not in classes:
+            continue
+
+        probabilities.append(
+            float(result[classes.index(1)])
+        )
+
+    if not probabilities:
+        raise ValueError("Prédiction impossible.")
+
+    average_probability = float(
+        np.mean(probabilities)
+    )
+
+    return average_probability
+
+
+# ==========================================================
+# COMPLETE ANALYSIS
+# ==========================================================
+
+def analyse_market(symbol, duration):
+    interval = DURATIONS[duration]["interval"]
+
+    df = get_candles(symbol, interval)
+
+    X, y, features = build_dataset(
+        df,
+        duration,
+    )
+
+    # Sauvegarde des observations historiques.
+    save_observations(
+        symbol,
+        duration,
+        X.values,
+        y.values,
+    )
+
+    models, validation = train_models(X, y)
+
+    latest = features.iloc[[-1]]
+
+    if latest.isna().any().any():
+        raise ValueError("Indicateurs incomplets.")
+
+    probability_up = predict_direction(
+        models,
+        latest,
+    )
+
+    price = float(df["close"].iloc[-1])
+
+    # Seuil neutre pour éviter de présenter
+    # chaque petite variation comme une tendance claire.
+    if probability_up >= 0.55:
+        direction = "UP"
+        arrow = "⬆️"
+    elif probability_up <= 0.45:
+        direction = "DOWN"
+        arrow = "⬇️"
+    else:
+        direction = "NEUTRAL"
+        arrow = "↔️"
+
+    confidence = (
+        probability_up
+        if direction == "UP"
+        else 1 - probability_up
+        if direction == "DOWN"
+        else max(probability_up, 1 - probability_up)
+    )
+
+    return {
+        "symbol": symbol,
+        "duration": duration,
+        "price": price,
+        "direction": direction,
+        "arrow": arrow,
+        "probability_up": probability_up,
+        "confidence": confidence,
+        "validation": validation,
+        "models": len(models),
+    }
+
+
+# ==========================================================
+# TELEGRAM USER SETTINGS
+# ==========================================================
+
+def get_user_settings(context):
+    if "symbol" not in context.user_data:
+        context.user_data["symbol"] = DEFAULT_CRYPTO
+
+    if "duration" not in context.user_data:
+        context.user_data["duration"] = DEFAULT_DURATION
+
+    return (
+        context.user_data["symbol"],
+        context.user_data["duration"],
+    )
+
+
+# ==========================================================
+# KEYBOARDS
+# ==========================================================
+
+def main_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "🪙 Choisir crypto",
+                callback_data="menu_crypto",
+            ),
+            InlineKeyboardButton(
+                "⏱ Durée",
+                callback_data="menu_duration",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "🔍 Analyser",
+                callback_data="analyse",
+            ),
+            InlineKeyboardButton(
+                "📊 Statistiques",
+                callback_data="stats",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "📚 Historique",
+                callback_data="history",
+            ),
+            InlineKeyboardButton(
+                "🔄 Réinitialiser",
+                callback_data="reset",
+            ),
+        ],
+    ])
+
 
 def crypto_keyboard():
     buttons = []
 
-    for i in range(0, len(CRYPTO), 2):
-        row = [
-            InlineKeyboardButton(
-                CRYPTO[i],
-                callback_data=f"coin:{CRYPTO[i]}",
-            )
-        ]
+    for index in range(0, len(CRYPTO), 3):
+        row = []
 
-        if i + 1 < len(CRYPTO):
+        for symbol in CRYPTO[index:index + 3]:
             row.append(
                 InlineKeyboardButton(
-                    CRYPTO[i + 1],
-                    callback_data=f"coin:{CRYPTO[i + 1]}",
+                    symbol,
+                    callback_data=f"crypto_{symbol}",
                 )
             )
 
@@ -778,33 +825,29 @@ def crypto_keyboard():
 
     buttons.append([
         InlineKeyboardButton(
-            "Statistiques",
-            callback_data="stats",
-        ),
-        InlineKeyboardButton(
-            "Réinitialiser",
-            callback_data="reset",
-        ),
+            "⬅️ Retour",
+            callback_data="home",
+        )
     ])
 
     return InlineKeyboardMarkup(buttons)
 
 
-def duration_keyboard(symbol):
+def duration_keyboard():
     buttons = []
 
     for duration in DURATIONS:
         buttons.append([
             InlineKeyboardButton(
                 duration,
-                callback_data=f"dur:{symbol}:{duration}",
+                callback_data=f"duration_{duration}",
             )
         ])
 
     buttons.append([
         InlineKeyboardButton(
-            "Retour",
-            callback_data="menu",
+            "⬅️ Retour",
+            callback_data="home",
         )
     ])
 
@@ -812,250 +855,29 @@ def duration_keyboard(symbol):
 
 
 def panel_keyboard():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "Nouvelle analyse",
-                callback_data="menu",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "Statistiques",
-                callback_data="stats",
-            ),
-            InlineKeyboardButton(
-                "Réinitialiser",
-                callback_data="reset",
-            ),
-        ],
-    ])
+    return main_keyboard()
 
+
+# ==========================================================
+# TELEGRAM COMMANDS
+# ==========================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Choisis une cryptomonnaie :",
-        reply_markup=crypto_keyboard(),
+    get_user_settings(context)
+
+    message = (
+        "🚀 CRYPTO AI PRO\n\n"
+        "Analyse expérimentale des tendances du marché.\n\n"
+        "Choisis une crypto et une durée, puis lance "
+        "une analyse basée sur plusieurs modèles "
+        "d'apprentissage automatique.\n\n"
+        "Les résultats sont éducatifs et ne constituent "
+        "pas des conseils financiers."
     )
-
-
-async def show_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-
-    with db_connection() as db:
-        total = db.execute("""
-            SELECT COUNT(*) AS n
-            FROM predictions
-            WHERE status = 'verified'
-        """).fetchone()["n"]
-
-        correct = db.execute("""
-            SELECT COUNT(*) AS n
-            FROM predictions
-            WHERE status = 'verified'
-            AND (
-                (probability >= 0.5 AND actual_direction = 1)
-                OR
-                (probability < 0.5 AND actual_direction = 0)
-            )
-        """).fetchone()["n"]
-
-        pending = db.execute("""
-            SELECT COUNT(*) AS n
-            FROM predictions
-            WHERE status = 'pending'
-        """).fetchone()["n"]
-
-    accuracy = (
-        correct / total * 100
-        if total else 0
-    )
-
-    await query.edit_message_text(
-        "STATISTIQUES\n\n"
-        f"Prédictions vérifiées : {total}\n"
-        f"Prédictions en attente : {pending}\n"
-        f"Résultats concordants : {correct}\n"
-        f"Taux de concordance : {accuracy:.1f} %\n\n"
-        "Ces statistiques décrivent les résultats passés "
-        "et ne garantissent pas les résultats futurs.",
-        reply_markup=panel_keyboard(),
-    )
-
-
-async def reset_memory(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-
-    with db_connection() as db:
-        db.execute("DELETE FROM predictions")
-        db.execute("DELETE FROM model_history")
-        db.commit()
-
-    await query.edit_message_text(
-        "Mémoire réinitialisée.",
-        reply_markup=panel_keyboard(),
-    )
-
-
-async def show_prediction(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    symbol,
-    duration,
-):
-    query = update.callback_query
-
-    await query.answer()
-
-    try:
-        result = await asyncio.to_thread(
-            train_and_predict,
-            symbol,
-            duration,
-        )
-
-        probability = result["probability"]
-
-        if probability > 0.5:
-            arrow = "⬆️"
-        elif probability < 0.5:
-            arrow = "⬇️"
-        else:
-            arrow = "↔️"
-
-        save_prediction(
-            symbol=symbol,
-            duration=duration,
-            entry_price=result["price"],
-            probability=probability,
-            features=result["features"],
-            due_open=result["due_open"],
-        )
-
-        # Message de résultat : flèche seule.
-        await query.message.reply_text(
-            arrow,
-            reply_markup=panel_keyboard(),
-        )
-
-        logger.info(
-            "%s %s : %.4f | accord %.2f | validation %.2f",
-            symbol,
-            duration,
-            probability,
-            result["agreement"],
-            result["accuracy"],
-        )
-
-    except Exception as error:
-        logger.exception("Erreur de prédiction")
-
-        await query.message.reply_text(
-            "Impossible de réaliser l'analyse pour le moment.\n"
-            "Réessaie dans quelques instants.",
-            reply_markup=panel_keyboard(),
-        )
-
-
-async def callbacks(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    query = update.callback_query
-    data = query.data
-
-    if data == "menu":
-        await query.answer()
-
-        await query.edit_message_text(
-            "Choisis une cryptomonnaie :",
-            reply_markup=crypto_keyboard(),
-        )
-        return
-
-    if data == "stats":
-        await query.answer()
-        await show_stats(update, context)
-        return
-
-    if data == "reset":
-        await query.answer()
-        await reset_memory(update, context)
-        return
-
-    if data.startswith("coin:"):
-        await query.answer()
-
-        symbol = data.split(":", 1)[1]
-
-        await query.edit_message_text(
-            f"{symbol} : choisis une durée.",
-            reply_markup=duration_keyboard(symbol),
-        )
-        return
-
-    if data.startswith("dur:"):
-        parts = data.split(":")
-
-        if len(parts) != 3:
-            await query.answer("Choix invalide.")
-            return
-
-        symbol = parts[1]
-        duration = parts[2]
-
-        if symbol not in CRYPTO or duration not in DURATIONS:
-            await query.answer("Choix invalide.")
-            return
-
-        await show_prediction(
-            update,
-            context,
-            symbol,
-            duration,
-        )
-
-
-# ============================================================
-# COMMANDES
-# ============================================================
-
-async def stats_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    with db_connection() as db:
-        total = db.execute("""
-            SELECT COUNT(*) AS n
-            FROM predictions
-            WHERE status = 'verified'
-        """).fetchone()["n"]
-
-        correct = db.execute("""
-            SELECT COUNT(*) AS n
-            FROM predictions
-            WHERE status = 'verified'
-            AND (
-                (probability >= 0.5 AND actual_direction = 1)
-                OR
-                (probability < 0.5 AND actual_direction = 0)
-            )
-        """).fetchone()["n"]
-
-        pending = db.execute("""
-            SELECT COUNT(*) AS n
-            FROM predictions
-            WHERE status = 'pending'
-        """).fetchone()["n"]
-
-    rate = correct / total * 100 if total else 0
 
     await update.message.reply_text(
-        "STATISTIQUES\n\n"
-        f"Vérifiées : {total}\n"
-        f"En attente : {pending}\n"
-        f"Concordantes : {correct}\n"
-        f"Taux de concordance : {rate:.1f} %"
+        message,
+        reply_markup=main_keyboard(),
     )
 
 
@@ -1064,51 +886,335 @@ async def help_command(
     context: ContextTypes.DEFAULT_TYPE,
 ):
     await update.message.reply_text(
-        "/start : ouvrir le menu\n"
-        "/stats : voir les statistiques\n"
-        "/help : afficher l'aide\n\n"
-        "Bot d'analyse expérimentale. "
-        "Aucune transaction n'est exécutée."
+        "CRYPTO AI PRO\n\n"
+        "/start - Menu principal\n"
+        "/analyse - Lancer une analyse\n"
+        "/stats - Statistiques\n"
+        "/aide - Aide\n\n"
+        "Le bot utilise les données publiques de Binance. "
+        "Il ne réalise aucune transaction."
     )
 
 
-# ============================================================
-# DÉMARRAGE ET ARRÊT
-# ============================================================
+async def analyse_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    await run_analysis(
+        update,
+        context,
+        from_callback=False,
+    )
 
-async def post_init(application):
-    application.bot_data["verification_task"] = (
-        application.create_task(
-            verification_loop(application)
+
+async def stats_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    total, verified, correct, accuracy = get_statistics(
+        update.effective_user.id
+    )
+
+    await update.message.reply_text(
+        "📊 STATISTIQUES\n\n"
+        f"Analyses enregistrées : {total}\n"
+        f"Observations vérifiées : {verified}\n"
+        f"Concordances : {correct}\n"
+        f"Taux de concordance : {accuracy:.1f}%\n\n"
+        "Ces statistiques décrivent les résultats passés "
+        "et ne garantissent pas les résultats futurs."
+    )
+
+
+# ==========================================================
+# RUN ANALYSIS
+# ==========================================================
+
+async def run_analysis(
+    update,
+    context,
+    from_callback=True,
+):
+    symbol, duration = get_user_settings(context)
+
+    if from_callback:
+        query = update.callback_query
+        await query.answer()
+
+        await query.edit_message_text(
+            "⏳ Analyse expérimentale en cours..."
         )
+
+    else:
+        query = None
+
+        await update.message.reply_text(
+            "⏳ Analyse expérimentale en cours..."
+        )
+
+    try:
+        result = await asyncio.to_thread(
+            analyse_market,
+            symbol,
+            duration,
+        )
+
+        save_prediction(
+            update.effective_user.id,
+            symbol,
+            duration,
+            result["direction"],
+            result["probability_up"],
+            result["price"],
+        )
+
+        # Flèche seule, sans texte sous celle-ci.
+        arrow = result["arrow"]
+
+        if query:
+            await query.message.reply_text(
+                arrow,
+                reply_markup=panel_keyboard(),
+            )
+        else:
+            await update.message.reply_text(
+                arrow,
+                reply_markup=panel_keyboard(),
+            )
+
+        logger.info(
+            "Analyse terminée : %s %s",
+            symbol,
+            duration,
+        )
+
+    except Exception as error:
+        logger.exception("Erreur analyse")
+
+        error_message = (
+            "Impossible de terminer l'analyse.\n"
+            "Vérifie la disponibilité de la paire "
+            "et réessaie."
+        )
+
+        if query:
+            await query.message.reply_text(
+                error_message,
+                reply_markup=main_keyboard(),
+            )
+        else:
+            await update.message.reply_text(
+                error_message,
+                reply_markup=main_keyboard(),
+            )
+
+
+# ==========================================================
+# HISTORY
+# ==========================================================
+
+async def show_history(
+    update,
+    context,
+):
+    query = update.callback_query
+    await query.answer()
+
+    with db_connection() as conn:
+        rows = conn.execute("""
+            SELECT symbol, duration, prediction,
+                   probability, created_at
+            FROM predictions
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 10
+        """, (update.effective_user.id,)).fetchall()
+
+    if not rows:
+        await query.edit_message_text(
+            "Aucune analyse enregistrée.",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    lines = ["📚 DERNIÈRES ANALYSES\n"]
+
+    for row in rows:
+        date = datetime.fromtimestamp(
+            row["created_at"],
+            tz=timezone.utc,
+        ).strftime("%d/%m %H:%M")
+
+        symbol = row["symbol"]
+        duration = row["duration"]
+        direction = row["prediction"]
+
+        if direction == "UP":
+            arrow = "⬆️"
+        elif direction == "DOWN":
+            arrow = "⬇️"
+        else:
+            arrow = "↔️"
+
+        lines.append(
+            f"{date} | {symbol} | {duration} | {arrow}"
+        )
+
+    await query.edit_message_text(
+        "\n".join(lines),
+        reply_markup=main_keyboard(),
     )
 
 
-async def post_shutdown(application):
-    task = application.bot_data.get("verification_task")
+# ==========================================================
+# CALLBACK HANDLER
+# ==========================================================
 
-    if task:
-        task.cancel()
+async def button_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    query = update.callback_query
 
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+    data = query.data
 
+    if data == "home":
+        await query.answer()
+
+        await query.edit_message_text(
+            "🚀 CRYPTO AI PRO\n\n"
+            "Choisis une action.",
+            reply_markup=main_keyboard(),
+        )
+
+    elif data == "menu_crypto":
+        await query.answer()
+
+        await query.edit_message_text(
+            "🪙 Choisis une cryptomonnaie :",
+            reply_markup=crypto_keyboard(),
+        )
+
+    elif data == "menu_duration":
+        await query.answer()
+
+        await query.edit_message_text(
+            "⏱ Choisis une durée :",
+            reply_markup=duration_keyboard(),
+        )
+
+    elif data.startswith("crypto_"):
+        symbol = data.replace("crypto_", "", 1)
+
+        if symbol not in CRYPTO:
+            await query.answer(
+                "Crypto inconnue.",
+                show_alert=True,
+            )
+            return
+
+        context.user_data["symbol"] = symbol
+
+        await query.answer(
+            f"{symbol} sélectionnée."
+        )
+
+        await query.edit_message_text(
+            f"🪙 Crypto sélectionnée : {symbol}",
+            reply_markup=main_keyboard(),
+        )
+
+    elif data.startswith("duration_"):
+        duration = data.replace("duration_", "", 1)
+
+        if duration not in DURATIONS:
+            await query.answer(
+                "Durée inconnue.",
+                show_alert=True,
+            )
+            return
+
+        context.user_data["duration"] = duration
+
+        await query.answer(
+            f"Durée : {duration}"
+        )
+
+        await query.edit_message_text(
+            f"⏱ Durée sélectionnée : {duration}",
+            reply_markup=main_keyboard(),
+        )
+
+    elif data == "analyse":
+        await run_analysis(
+            update,
+            context,
+            from_callback=True,
+        )
+
+    elif data == "stats":
+        await query.answer()
+
+        total, verified, correct, accuracy = get_statistics(
+            update.effective_user.id
+        )
+
+        await query.edit_message_text(
+            "📊 STATISTIQUES\n\n"
+            f"Analyses enregistrées : {total}\n"
+            f"Observations vérifiées : {verified}\n"
+            f"Concordances : {correct}\n"
+            f"Taux de concordance : {accuracy:.1f}%\n\n"
+            "Les performances passées ne garantissent "
+            "pas les résultats futurs.",
+            reply_markup=main_keyboard(),
+        )
+
+    elif data == "history":
+        await show_history(
+            update,
+            context,
+        )
+
+    elif data == "reset":
+        await query.answer()
+
+        context.user_data.clear()
+
+        get_user_settings(context)
+
+        await query.edit_message_text(
+            "🔄 Paramètres réinitialisés.",
+            reply_markup=main_keyboard(),
+        )
+
+
+# ==========================================================
+# ERROR HANDLER
+# ==========================================================
+
+async def error_handler(
+    update: object,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    logger.exception(
+        "Erreur Telegram :",
+        exc_info=context.error,
+    )
+
+
+# ==========================================================
+# MAIN
+# ==========================================================
 
 def main():
-    if not TOKEN:
-        raise RuntimeError(
-            "La variable TOKEN est absente."
-        )
-
     init_database()
+
+    logger.info("Démarrage de CRYPTO AI PRO...")
 
     application = (
         Application.builder()
         .token(TOKEN)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
         .build()
     )
 
@@ -1117,20 +1223,28 @@ def main():
     )
 
     application.add_handler(
+        CommandHandler("aide", help_command)
+    )
+
+    application.add_handler(
+        CommandHandler("analyse", analyse_command)
+    )
+
+    application.add_handler(
         CommandHandler("stats", stats_command)
     )
 
     application.add_handler(
-        CommandHandler("help", help_command)
+        CallbackQueryHandler(button_handler)
     )
 
-    application.add_handler(
-        CallbackQueryHandler(callbacks)
+    application.add_error_handler(error_handler)
+
+    logger.info("Bot prêt.")
+
+    application.run_polling(
+        drop_pending_updates=True,
     )
-
-    logger.info("Bot démarré.")
-
-    application.run_polling()
 
 
 if __name__ == "__main__":
