@@ -1,7 +1,6 @@
 
 
 import os
-import io
 import json
 import time
 import sqlite3
@@ -12,19 +11,13 @@ import requests
 import numpy as np
 import pandas as pd
 
-from PIL import Image, ImageDraw, ImageFont
-
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier, ExtraTreesClassifier
 from sklearn.metrics import accuracy_score, brier_score_loss
 
-from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-)
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -38,9 +31,8 @@ from telegram.ext import (
 # ==================================================
 
 TOKEN = os.getenv("TOKEN")
-
 BINANCE_URL = "https://api.binance.com/api/v3/klines"
-DB_PATH = "trade_memory.sqlite3"
+DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -57,16 +49,16 @@ CRYPTOS = [
 ]
 
 DURATIONS = {
-    "1m":  ("1 minute", "1m", 1),
-    "5m":  ("5 minutes", "1m", 5),
+    "1m": ("1 minute", "1m", 1),
+    "5m": ("5 minutes", "1m", 5),
     "15m": ("15 minutes", "5m", 3),
     "30m": ("30 minutes", "5m", 6),
-    "1h":  ("1 heure", "15m", 4),
-    "2h":  ("2 heures", "15m", 8),
-    "4h":  ("4 heures", "1h", 4),
+    "1h": ("1 heure", "15m", 4),
+    "2h": ("2 heures", "15m", 8),
+    "4h": ("4 heures", "1h", 4),
     "12h": ("12 heures", "1h", 12),
-    "1d":  ("24 heures", "1h", 24),
-    "1w":  ("7 jours", "4h", 42),
+    "1d": ("24 heures", "1h", 24),
+    "1w": ("7 jours", "4h", 42),
 }
 
 INTERVAL_MS = {
@@ -100,9 +92,9 @@ FEATURES = [
 # ==================================================
 
 def db_connection():
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    return connection
+    db = sqlite3.connect(DB_PATH)
+    db.row_factory = sqlite3.Row
+    return db
 
 
 def init_database():
@@ -150,13 +142,9 @@ def save_observation(
     with db_connection() as db:
         db.execute("""
             INSERT INTO observations (
-                symbol,
-                duration,
-                entry_price,
-                probability,
-                features_json,
-                due_open,
-                created_at
+                symbol, duration, entry_price,
+                probability, features_json,
+                due_open, created_at
             )
             VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (
@@ -176,12 +164,8 @@ def save_model_metrics(symbol, duration, accuracy, brier, sample_size):
     with db_connection() as db:
         db.execute("""
             INSERT INTO model_history (
-                symbol,
-                duration,
-                accuracy,
-                brier,
-                sample_size,
-                created_at
+                symbol, duration, accuracy,
+                brier, sample_size, created_at
             )
             VALUES (?, ?, ?, ?, ?, ?)
         """, (
@@ -212,55 +196,35 @@ def get_candles(symbol, interval, limit=1000):
     )
 
     response.raise_for_status()
-    candles = response.json()
-
-    if not candles:
-        raise ValueError("Aucune donnée reçue.")
 
     columns = [
-        "open_time",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "close_time",
-        "quote_volume",
-        "trades",
-        "taker_buy_base",
-        "taker_buy_quote",
-        "ignore",
+        "open_time", "open", "high", "low",
+        "close", "volume", "close_time",
+        "quote_volume", "trades",
+        "taker_buy_base", "taker_buy_quote", "ignore",
     ]
 
-    df = pd.DataFrame(candles, columns=columns)
+    df = pd.DataFrame(response.json(), columns=columns)
 
-    numeric_columns = [
-        "open_time",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "close_time",
-    ]
-
-    for column in numeric_columns:
+    for column in [
+        "open_time", "open", "high", "low",
+        "close", "volume", "close_time",
+    ]:
         df[column] = pd.to_numeric(df[column], errors="coerce")
 
     df = df.dropna().reset_index(drop=True)
 
-    # La dernière bougie peut être encore en formation.
     now_ms = int(time.time() * 1000)
     df = df[df["close_time"] < now_ms]
 
     if len(df) < 300:
-        raise ValueError("Pas assez de données historiques.")
+        raise ValueError("Historique insuffisant.")
 
     return df.reset_index(drop=True)
 
 
 # ==================================================
-# TECHNICAL FEATURES
+# INDICATORS
 # ==================================================
 
 def calculate_rsi(close, period=14):
@@ -306,23 +270,20 @@ def build_features(df):
 
     features["rsi"] = calculate_rsi(close)
 
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
+    macd = (
+        close.ewm(span=12, adjust=False).mean()
+        - close.ewm(span=26, adjust=False).mean()
+    )
 
-    macd = ema12 - ema26
     signal = macd.ewm(span=9, adjust=False).mean()
 
     features["macd"] = macd / close
     features["macd_signal"] = signal / close
 
-    features["volatility"] = (
-        close.pct_change().rolling(20).std()
-    )
-
-    average_volume = volume.rolling(20).mean()
+    features["volatility"] = close.pct_change().rolling(20).std()
 
     features["volume_ratio"] = (
-        volume / average_volume.replace(0, np.nan)
+        volume / volume.rolling(20).mean().replace(0, np.nan)
     )
 
     middle = close.rolling(20).mean()
@@ -332,8 +293,7 @@ def build_features(df):
     lower = middle - 2 * deviation
 
     features["bollinger_position"] = (
-        (close - lower) /
-        (upper - lower).replace(0, np.nan)
+        (close - lower) / (upper - lower).replace(0, np.nan)
     )
 
     previous_close = close.shift(1)
@@ -344,20 +304,17 @@ def build_features(df):
         (low - previous_close).abs(),
     ], axis=1).max(axis=1)
 
-    atr = true_range.rolling(14).mean()
-
-    features["atr_ratio"] = atr / close
+    features["atr_ratio"] = (
+        true_range.rolling(14).mean() / close
+    )
 
     features["momentum"] = close / close.shift(10) - 1
 
-    return features.replace(
-        [np.inf, -np.inf],
-        np.nan,
-    )
+    return features.replace([np.inf, -np.inf], np.nan)
 
 
 # ==================================================
-# MACHINE LEARNING
+# MODELS
 # ==================================================
 
 def create_models():
@@ -435,24 +392,20 @@ def predict_market(symbol, duration):
 
     dataset = features.copy()
 
-    dataset["target"] = (
-        future_close > df["close"]
-    ).astype(float)
-
+    dataset["target"] = (future_close > df["close"]).astype(float)
     dataset.loc[future_close.isna(), "target"] = np.nan
 
     dataset = dataset.dropna().reset_index(drop=True)
 
     if len(dataset) < 300:
-        raise ValueError("Historique insuffisant pour l'analyse.")
+        raise ValueError("Pas assez de données.")
 
     X = dataset[FEATURES].astype(float)
     y = dataset["target"].astype(int)
 
     if y.nunique() < 2:
-        raise ValueError("Données trop uniformes pour entraîner les modèles.")
+        raise ValueError("Données trop uniformes.")
 
-    # Validation chronologique avec une zone de séparation.
     split = int(len(dataset) * 0.80)
     train_end = max(0, split - horizon)
 
@@ -472,21 +425,18 @@ def predict_market(symbol, duration):
         for model in create_models():
             model.fit(X_train, y_train)
 
-            probability = model.predict_proba(X_test)[:, 1]
-            validation_probabilities.append(probability)
+            validation_probabilities.append(
+                model.predict_proba(X_test)[:, 1]
+            )
 
-        average_probability = np.mean(
-            validation_probabilities,
-            axis=0,
-        )
+        average = np.mean(validation_probabilities, axis=0)
 
-        predictions = (average_probability >= 0.5).astype(int)
+        predictions = (average >= 0.5).astype(int)
 
         accuracy = accuracy_score(y_test, predictions)
-        brier = brier_score_loss(y_test, average_probability)
+        brier = brier_score_loss(y_test, average)
         sample_size = len(y_test)
 
-    # Réentraînement avec les données historiques disponibles.
     X_final = X.copy()
     y_final = y.copy()
 
@@ -512,13 +462,13 @@ def predict_market(symbol, duration):
             ignore_index=True,
         )
 
-    latest_features = features.iloc[-1][FEATURES]
+    latest = features.iloc[-1][FEATURES]
 
-    if latest_features.isna().any():
+    if latest.isna().any():
         raise ValueError("Indicateurs incomplets.")
 
     current_X = pd.DataFrame(
-        [latest_features.values],
+        [latest.values],
         columns=FEATURES,
     )
 
@@ -533,33 +483,28 @@ def predict_market(symbol, duration):
 
     probability = float(np.mean(probabilities))
 
-    # Accord entre les modèles : indicateur de dispersion,
-    # pas une probabilité de réussite.
     disagreement = float(np.std(probabilities))
 
     agreement = max(
-        0.0,
-        min(100.0, (1 - disagreement * 2) * 100),
+        0,
+        min(100, (1 - disagreement * 2) * 100),
     )
 
     if probability >= 0.53:
         arrow = "UP"
-        trend = "Tendance estimée à la hausse"
+        trend = "Hausse estimée"
     elif probability <= 0.47:
         arrow = "DOWN"
-        trend = "Tendance estimée à la baisse"
+        trend = "Baisse estimée"
     else:
         arrow = "NEUTRAL"
         trend = "Tendance incertaine"
 
     current_price = float(df.iloc[-1]["close"])
 
-    interval_ms = INTERVAL_MS[interval]
-
-    # Ouverture de la bougie correspondant à l'horizon.
     due_open = (
-        int(df.iloc[-1]["open_time"]) +
-        interval_ms * horizon
+        int(df.iloc[-1]["open_time"])
+        + INTERVAL_MS[interval] * horizon
     )
 
     save_observation(
@@ -567,7 +512,7 @@ def predict_market(symbol, duration):
         duration,
         current_price,
         probability,
-        latest_features.to_dict(),
+        latest.to_dict(),
         due_open,
     )
 
@@ -594,7 +539,7 @@ def predict_market(symbol, duration):
 
 
 # ==================================================
-# PERSISTENT VERIFICATION
+# VERIFICATION AND MEMORY
 # ==================================================
 
 def verify_pending_observations():
@@ -609,20 +554,15 @@ def verify_pending_observations():
             LIMIT 100
         """, (now_ms,)).fetchall()
 
-    verified = 0
-
     for row in rows:
         try:
-            duration = row["duration"]
-            symbol = row["symbol"]
-
-            interval = DURATIONS[duration][1]
+            interval = DURATIONS[row["duration"]][1]
             interval_ms = INTERVAL_MS[interval]
 
             response = requests.get(
                 BINANCE_URL,
                 params={
-                    "symbol": symbol + "USDT",
+                    "symbol": row["symbol"] + "USDT",
                     "interval": interval,
                     "startTime": row["due_open"],
                     "endTime": row["due_open"] + interval_ms,
@@ -642,45 +582,29 @@ def verify_pending_observations():
             if int(candle[0]) != int(row["due_open"]):
                 continue
 
-            actual_price = float(candle[4])
-
-            # La bougie doit être terminée avant validation.
             if int(candle[6]) >= now_ms:
                 continue
 
+            actual_price = float(candle[4])
             entry_price = float(row["entry_price"])
 
-            if actual_price > entry_price:
-                actual_direction = 1
-            elif actual_price < entry_price:
-                actual_direction = 0
+            if actual_price == entry_price:
+                status = "neutral"
+                actual_direction = None
             else:
-                # Mouvement nul : on ne classe pas le résultat.
-                with db_connection() as db:
-                    db.execute("""
-                        UPDATE observations
-                        SET status = 'neutral',
-                            actual_price = ?,
-                            verified_at = ?
-                        WHERE id = ?
-                    """, (
-                        actual_price,
-                        int(time.time()),
-                        row["id"],
-                    ))
-                    db.commit()
-
-                continue
+                status = "verified"
+                actual_direction = int(actual_price > entry_price)
 
             with db_connection() as db:
                 db.execute("""
                     UPDATE observations
-                    SET status = 'verified',
+                    SET status = ?,
                         actual_price = ?,
                         actual_direction = ?,
                         verified_at = ?
                     WHERE id = ?
                 """, (
+                    status,
                     actual_price,
                     actual_direction,
                     int(time.time()),
@@ -689,28 +613,19 @@ def verify_pending_observations():
 
                 db.commit()
 
-            verified += 1
-
         except Exception as error:
-            logger.warning(
-                "Erreur de vérification : %s",
-                error,
-            )
-
-    return verified
+            logger.warning("Vérification : %s", error)
 
 
 def get_statistics():
     with db_connection() as db:
         total = db.execute("""
-            SELECT COUNT(*)
-            FROM observations
+            SELECT COUNT(*) FROM observations
             WHERE status = 'verified'
         """).fetchone()[0]
 
         correct = db.execute("""
-            SELECT COUNT(*)
-            FROM observations
+            SELECT COUNT(*) FROM observations
             WHERE status = 'verified'
             AND (
                 (probability >= 0.5 AND actual_direction = 1)
@@ -720,175 +635,55 @@ def get_statistics():
         """).fetchone()[0]
 
         pending = db.execute("""
-            SELECT COUNT(*)
-            FROM observations
+            SELECT COUNT(*) FROM observations
             WHERE status = 'pending'
         """).fetchone()[0]
 
         neutral = db.execute("""
-            SELECT COUNT(*)
-            FROM observations
+            SELECT COUNT(*) FROM observations
             WHERE status = 'neutral'
         """).fetchone()[0]
-
-    accuracy = (correct / total * 100) if total else 0
 
     return {
         "total": total,
         "correct": correct,
         "pending": pending,
         "neutral": neutral,
-        "accuracy": accuracy,
+        "accuracy": correct / total * 100 if total else 0,
     }
 
 
 # ==================================================
-# BIG ARROW IMAGE
-# ==================================================
-
-def load_font(size):
-    font_paths = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-    ]
-
-    for path in font_paths:
-        try:
-            return ImageFont.truetype(path, size)
-        except OSError:
-            continue
-
-    return ImageFont.load_default()
-
-
-def create_arrow_image(direction):
-    width = 900
-    height = 650
-
-    image = Image.new(
-        "RGB",
-        (width, height),
-        (12, 17, 25),
-    )
-
-    draw = ImageDraw.Draw(image)
-
-    if direction == "UP":
-        color = (0, 235, 120)
-        points = [
-            (450, 55),
-            (790, 390),
-            (605, 390),
-            (605, 590),
-            (295, 590),
-            (295, 390),
-            (110, 390),
-        ]
-        title = "HAUSSE"
-
-    elif direction == "DOWN":
-        color = (255, 65, 75)
-        points = [
-            (295, 60),
-            (605, 60),
-            (605, 260),
-            (790, 260),
-            (450, 595),
-            (110, 260),
-            (295, 260),
-        ]
-        title = "BAISSE"
-
-    else:
-        color = (180, 190, 205)
-        points = [
-            (110, 235),
-            (590, 235),
-            (590, 145),
-            (790, 325),
-            (590, 505),
-            (590, 415),
-            (110, 415),
-        ]
-        title = "INCERTAIN"
-
-    draw.rounded_rectangle(
-        (25, 25, 875, 625),
-        radius=45,
-        outline=(45, 55, 70),
-        width=4,
-    )
-
-    draw.polygon(
-        points,
-        fill=color,
-    )
-
-    font = load_font(48)
-
-    bbox = draw.textbbox((0, 0), title, font=font)
-
-    text_width = bbox[2] - bbox[0]
-
-    draw.text(
-        ((width - text_width) / 2, 565),
-        title,
-        fill=(235, 240, 250),
-        font=font,
-    )
-
-    output = io.BytesIO()
-
-    image.save(
-        output,
-        format="PNG",
-        optimize=True,
-    )
-
-    output.seek(0)
-
-    return output
-
-
-# ==================================================
-# TELEGRAM INTERFACE
+# TELEGRAM MENUS
 # ==================================================
 
 def crypto_keyboard():
     buttons = []
 
     for i in range(0, len(CRYPTOS), 3):
-        row = [
+        buttons.append([
             InlineKeyboardButton(
                 crypto,
                 callback_data=f"crypto:{crypto}",
             )
             for crypto in CRYPTOS[i:i + 3]
-        ]
-
-        buttons.append(row)
+        ])
 
     return InlineKeyboardMarkup(buttons)
 
 
 def duration_keyboard():
+    items = list(DURATIONS.items())
     buttons = []
 
-    items = list(DURATIONS.items())
-
     for i in range(0, len(items), 2):
-        row = []
-
-        for key, value in items[i:i + 2]:
-            row.append(
-                InlineKeyboardButton(
-                    value[0],
-                    callback_data=f"duration:{key}",
-                )
+        buttons.append([
+            InlineKeyboardButton(
+                value[0],
+                callback_data=f"duration:{key}",
             )
-
-        buttons.append(row)
+            for key, value in items[i:i + 2]
+        ])
 
     buttons.append([
         InlineKeyboardButton(
@@ -921,6 +716,10 @@ def panel_keyboard():
     ])
 
 
+# ==================================================
+# DISPLAY
+# ==================================================
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
 
@@ -931,32 +730,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def show_statistics(update: Update):
-    stats = get_statistics()
-
-    text = (
-        "📊 STATISTIQUES\n\n"
-        f"Analyses vérifiées : {stats['total']}\n"
-        f"Estimations correctes : {stats['correct']}\n"
-        f"Taux historique : {stats['accuracy']:.1f}%\n"
-        f"En attente : {stats['pending']}\n"
-        f"Mouvements neutres : {stats['neutral']}\n\n"
-        "Ces statistiques décrivent les résultats passés "
-        "du modèle. Elles ne garantissent pas les résultats futurs."
-    )
-
-    await update.callback_query.message.reply_text(
-        text,
-        reply_markup=panel_keyboard(),
-    )
-
-
 async def show_prediction(update, context, symbol, duration):
     query = update.callback_query
 
     await query.edit_message_text(
-        "🧠 Analyse des données en cours...\n"
-        "Entraînement des modèles et comparaison des résultats."
+        "🧠 Analyse en cours..."
     )
 
     try:
@@ -966,19 +744,18 @@ async def show_prediction(update, context, symbol, duration):
             duration,
         )
 
-        image = create_arrow_image(result["arrow"])
-
         if result["arrow"] == "UP":
-            direction_text = "ESTIMATION : HAUSSE"
+            arrow = "⬆️"
         elif result["arrow"] == "DOWN":
-            direction_text = "ESTIMATION : BAISSE"
+            arrow = "⬇️"
         else:
-            direction_text = "ESTIMATION : INCERTAINE"
+            arrow = "↔️"
 
-        caption = (
+        text = (
+            f"{arrow}\n\n"
             f"📊 {symbol}/USDT\n"
-            f"⏱️ Horizon : {result['label']}\n\n"
-            f"{direction_text}\n\n"
+            f"⏱️ {result['label']}\n\n"
+            f"{result['trend']}\n\n"
             f"Probabilité estimée : "
             f"{result['probability']:.1f}%\n"
             f"Accord entre modèles : "
@@ -986,35 +763,50 @@ async def show_prediction(update, context, symbol, duration):
             f"Validation historique : "
             f"{result['accuracy']:.1f}%\n"
             f"Score Brier : {result['brier']:.3f}\n"
-            f"Échantillon de validation : "
-            f"{result['sample_size']}\n\n"
-            "🧠 Analyse expérimentale\n"
-            "Les résultats sont des estimations statistiques, "
-            "pas des garanties."
+            f"Échantillon : {result['sample_size']}\n\n"
+            "🧠 Analyse expérimentale"
         )
 
-        await query.message.reply_photo(
-            photo=image,
-            caption=caption,
+        await query.message.reply_text(
+            text,
             reply_markup=panel_keyboard(),
         )
 
     except Exception as error:
-        logger.exception("Erreur pendant l'analyse")
+        logger.exception("Erreur analyse")
 
         await query.message.reply_text(
             "⚠️ Analyse indisponible.\n\n"
-            "Cause possible : données insuffisantes, "
-            "problème de connexion ou modèle indisponible.\n\n"
             f"Détail : {str(error)[:250]}",
             reply_markup=panel_keyboard(),
         )
 
 
-async def callback_handler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def show_statistics(update):
+    stats = get_statistics()
+
+    text = (
+        "📊 STATISTIQUES\n\n"
+        f"Analyses vérifiées : {stats['total']}\n"
+        f"Estimations correctes : {stats['correct']}\n"
+        f"Taux historique : {stats['accuracy']:.1f}%\n"
+        f"En attente : {stats['pending']}\n"
+        f"Mouvements neutres : {stats['neutral']}\n\n"
+        "Les résultats passés ne garantissent pas "
+        "les résultats futurs."
+    )
+
+    await update.callback_query.message.reply_text(
+        text,
+        reply_markup=panel_keyboard(),
+    )
+
+
+# ==================================================
+# CALLBACKS
+# ==================================================
+
+async def callback_handler(update, context):
     query = update.callback_query
     await query.answer()
 
@@ -1027,7 +819,6 @@ async def callback_handler(
             "📊 Choisis une cryptomonnaie :",
             reply_markup=crypto_keyboard(),
         )
-
         return
 
     if data == "reset":
@@ -1038,14 +829,10 @@ async def callback_handler(
             "Choisis une cryptomonnaie :",
             reply_markup=crypto_keyboard(),
         )
-
         return
 
     if data == "stats":
-        await asyncio.to_thread(
-            verify_pending_observations
-        )
-
+        await asyncio.to_thread(verify_pending_observations)
         await show_statistics(update)
         return
 
@@ -1058,22 +845,17 @@ async def callback_handler(
         context.user_data["symbol"] = symbol
 
         await query.edit_message_text(
-            f"📊 Crypto sélectionnée : {symbol}\n\n"
-            "Choisis maintenant l'horizon de l'analyse :",
+            f"📊 {symbol} sélectionné.\n\n"
+            "Choisis la durée :",
             reply_markup=duration_keyboard(),
         )
-
         return
 
     if data.startswith("duration:"):
         duration = data.split(":", 1)[1]
-
-        if duration not in DURATIONS:
-            return
-
         symbol = context.user_data.get("symbol")
 
-        if not symbol:
+        if duration not in DURATIONS or not symbol:
             await query.edit_message_text(
                 "Choisis d'abord une cryptomonnaie.",
                 reply_markup=crypto_keyboard(),
@@ -1092,13 +874,8 @@ async def callback_handler(
 # COMMANDS
 # ==================================================
 
-async def stats_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    await asyncio.to_thread(
-        verify_pending_observations
-    )
+async def stats_command(update, context):
+    await asyncio.to_thread(verify_pending_observations)
 
     stats = get_statistics()
 
@@ -1108,22 +885,36 @@ async def stats_command(
         f"Estimations correctes : {stats['correct']}\n"
         f"Taux historique : {stats['accuracy']:.1f}%\n"
         f"En attente : {stats['pending']}\n"
-        f"Mouvements neutres : {stats['neutral']}\n\n"
-        "Les performances passées ne prédisent pas "
-        "les performances futures."
+        f"Mouvements neutres : {stats['neutral']}"
     )
 
 
-async def help_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def help_command(update, context):
     await update.message.reply_text(
-        "Commandes disponibles :\n\n"
         "/start - Ouvrir le menu\n"
-        "/stats - Voir les statistiques\n"
+        "/stats - Statistiques\n"
         "/help - Aide"
     )
+
+
+# ==================================================
+# BACKGROUND VERIFICATION
+# ==================================================
+
+async def verification_loop():
+    while True:
+        try:
+            await asyncio.to_thread(
+                verify_pending_observations
+            )
+        except Exception:
+            logger.exception("Erreur de vérification automatique")
+
+        await asyncio.sleep(60)
+
+
+async def post_init(application):
+    application.create_task(verification_loop())
 
 
 # ==================================================
@@ -1133,7 +924,7 @@ async def help_command(
 def main():
     if not TOKEN:
         raise RuntimeError(
-            "La variable d'environnement TOKEN est absente."
+            "TOKEN absent des variables Railway."
         )
 
     init_database()
@@ -1141,6 +932,7 @@ def main():
     application = (
         Application.builder()
         .token(TOKEN)
+        .post_init(post_init)
         .build()
     )
 
