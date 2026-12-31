@@ -42,7 +42,7 @@ TOKEN = os.getenv("TOKEN")
 BINANCE_URL = "https://api.binance.com/api/v3/klines"
 DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
 
-LABEL_VERSION = 3
+LABEL_VERSION = 4
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -106,6 +106,10 @@ FEATURE_COLUMNS = [
     "momentum_10",
     "momentum_20",
     "momentum_50",
+    "slope_10",
+    "slope_20",
+    "dist_high_20",
+    "dist_low_20",
 ]
 
 
@@ -394,6 +398,15 @@ def calculate_rsi(close, period=14):
     return 100 - (100 / (1 + rs))
 
 
+def linear_slope(series, window):
+    if len(series) < window:
+        return np.nan
+    y = series.iloc[-window:].values
+    x = np.arange(window)
+    slope = np.polyfit(x, y, 1)[0]
+    return slope / series.iloc[-1]
+
+
 def build_features(df):
     data = df.copy()
 
@@ -484,6 +497,19 @@ def build_features(df):
     data["momentum_20"] = close / close.shift(20) - 1
     data["momentum_50"] = close / close.shift(50) - 1
 
+    # Améliorations pour mieux analyser la courbe
+    data["slope_10"] = close.rolling(10).apply(
+        lambda x: linear_slope(pd.Series(x), 10), raw=False
+    )
+    data["slope_20"] = close.rolling(20).apply(
+        lambda x: linear_slope(pd.Series(x), 20), raw=False
+    )
+
+    high_20 = high.rolling(20).max()
+    low_20 = low.rolling(20).min()
+    data["dist_high_20"] = (close - high_20) / close
+    data["dist_low_20"] = (close - low_20) / close
+
     data = data.replace(
         [np.inf, -np.inf],
         np.nan,
@@ -541,28 +567,28 @@ def create_models():
         ),
 
         "random_forest": RandomForestClassifier(
-            n_estimators=250,
-            max_depth=8,
-            min_samples_leaf=5,
+            n_estimators=300,
+            max_depth=10,
+            min_samples_leaf=4,
             class_weight="balanced",
             random_state=42,
             n_jobs=-1,
         ),
 
         "extra_trees": ExtraTreesClassifier(
-            n_estimators=250,
-            max_depth=8,
-            min_samples_leaf=5,
+            n_estimators=300,
+            max_depth=10,
+            min_samples_leaf=4,
             class_weight="balanced",
             random_state=42,
             n_jobs=-1,
         ),
 
         "gradient_boosting": HistGradientBoostingClassifier(
-            max_iter=150,
+            max_iter=200,
             learning_rate=0.05,
-            max_leaf_nodes=15,
-            l2_regularization=1.0,
+            max_leaf_nodes=20,
+            l2_regularization=0.5,
             random_state=42,
         ),
     }
@@ -1131,92 +1157,34 @@ async def show_prediction(
 
         probability = result["probability"]
         agreement = result["agreement"]
-        features = result["features"]
-        price = result["price"]
-        regime = result["regime"]
 
-        rsi = features.get("rsi", 50)
-        macd_hist = features.get("macd_hist", 0)
-        bb_position = features.get("bb_position", 0.5)
-        atr_ratio = features.get("atr_ratio", 0.01)
-
-        if probability >= 0.55 and agreement >= 0.75:
+        # Uniquement une flèche : hausse ou baisse
+        if probability >= 0.5:
             arrow = "⬆️"
-            signal = "ACHAT (LONG)"
-            direction_text = "HAUSSE probable"
-        elif probability <= 0.45 and agreement >= 0.75:
+        else:
             arrow = "⬇️"
-            signal = "VENTE (SHORT)"
-            direction_text = "BAISSE probable"
-        else:
-            arrow = "↔️"
-            signal = "ATTENDRE"
-            direction_text = "Pas de signal clair"
-
-        # SL / TP basés sur ATR
-        risk = 1.5 * atr_ratio * price
-        reward = 2.0 * risk
-
-        if signal == "ACHAT (LONG)":
-            sl = price - risk
-            tp = price + reward
-        elif signal == "VENTE (SHORT)":
-            sl = price + risk
-            tp = price - reward
-        else:
-            sl = tp = None
-
-        # Message d'analyse de la courbe
-        message = (
-            f"{arrow} {symbol} — {duration}\n\n"
-            f"Analyse de la courbe :\n"
-            f"• Régime de marché : {regime}\n"
-            f"• RSI : {rsi:.1f}\n"
-            f"• MACD Hist : {macd_hist:.5f}\n"
-            f"• Position Bollinger : {bb_position:.2f}\n"
-            f"• ATR ratio : {atr_ratio:.4f}\n\n"
-            f"Prédiction trading :\n"
-            f"• Direction : {direction_text}\n"
-            f"• Probabilité hausse : {probability*100:.1f} %\n"
-            f"• Accord des modèles : {agreement*100:.0f} %\n"
-            f"• Signal : {signal}\n"
-            f"• Prix d'entrée : {price:.4f}\n"
-        )
-
-        if sl is not None:
-            message += (
-                f"• Stop Loss suggéré : {sl:.4f}\n"
-                f"• Take Profit suggéré : {tp:.4f}\n"
-            )
-
-        message += (
-            f"\nValidation historique : {result['accuracy']*100:.1f} %\n"
-            "⚠️ Analyse expérimentale uniquement. "
-            "Aucun conseil en investissement."
-        )
 
         save_prediction(
             symbol=symbol,
             duration=duration,
-            entry_price=price,
+            entry_price=result["price"],
             probability=probability,
-            features=features,
+            features=result["features"],
             due_open=result["due_open"],
         )
 
         await query.message.reply_text(
-            message,
+            arrow,
             reply_markup=panel_keyboard(),
         )
 
         logger.info(
             "%s %s | probabilité %.4f | "
-            "accord %.2f | signal %s | validation %.2f",
+            "accord %.2f | validation %.2f",
             symbol,
             duration,
             probability,
             agreement,
-            signal,
             result["accuracy"],
         )
 
