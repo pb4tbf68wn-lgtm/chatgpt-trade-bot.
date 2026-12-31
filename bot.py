@@ -6,18 +6,13 @@ import time
 import sqlite3
 import logging
 import asyncio
-from io import BytesIO
+from datetime import datetime
 
 import requests
 import numpy as np
 import pandas as pd
-import matplotlib
 
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
-from matplotlib.patches import Rectangle
+from aiohttp import web
 
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -33,10 +28,8 @@ from telegram import (
     Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    InputMediaPhoto,
+    WebAppInfo,
 )
-from telegram.error import BadRequest
-
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -50,11 +43,13 @@ from telegram.ext import (
 # ============================================================
 
 TOKEN = os.getenv("TOKEN")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").rstrip("/")
+WEB_PORT = int(os.getenv("PORT", "8080"))
+
 BINANCE_URL = "https://api.binance.com/api/v3/klines"
 DB_PATH = os.getenv("DB_PATH", "trade_memory.sqlite3")
 
 LABEL_VERSION = 2
-CHART_REFRESH_SECONDS = 5
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -126,7 +121,10 @@ FEATURE_COLUMNS = [
 # ============================================================
 
 def db_connection():
-    connection = sqlite3.connect(DB_PATH, timeout=30)
+    connection = sqlite3.connect(
+        DB_PATH,
+        timeout=30,
+    )
     connection.row_factory = sqlite3.Row
     return connection
 
@@ -312,7 +310,7 @@ def save_model_history(
 
 
 # ============================================================
-# BINANCE DATA
+# DONNÉES BINANCE
 # ============================================================
 
 def get_candles(symbol, interval, limit=1000):
@@ -350,12 +348,12 @@ def get_candles(symbol, interval, limit=1000):
     df = pd.DataFrame(data, columns=columns)
 
     numeric_columns = [
+        "open_time",
         "open",
         "high",
         "low",
         "close",
         "volume",
-        "open_time",
         "close_time",
     ]
 
@@ -379,383 +377,6 @@ def get_candles(symbol, interval, limit=1000):
         )
 
     return df.reset_index(drop=True)
-
-
-# ============================================================
-# GRAPHIQUE EN DIRECT
-# ============================================================
-
-def get_live_chart_data(symbol):
-    response = requests.get(
-        BINANCE_URL,
-        params={
-            "symbol": symbol + "USDT",
-            "interval": "1m",
-            "limit": 100,
-        },
-        timeout=15,
-    )
-
-    response.raise_for_status()
-    raw = response.json()
-
-    if not isinstance(raw, list) or len(raw) < 10:
-        raise ValueError("Données du graphique indisponibles.")
-
-    columns = [
-        "open_time",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "close_time",
-        "quote_volume",
-        "trades",
-        "taker_buy_base",
-        "taker_buy_quote",
-        "ignore",
-    ]
-
-    df = pd.DataFrame(raw, columns=columns)
-
-    for column in [
-        "open_time",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "close_time",
-    ]:
-        df[column] = pd.to_numeric(
-            df[column],
-            errors="coerce",
-        )
-
-    df = df.dropna()
-
-    # On garde les bougies terminées.
-    now_ms = int(time.time() * 1000)
-
-    df = df[
-        df["close_time"] < now_ms
-    ].copy()
-
-    if df.empty:
-        raise ValueError("Aucune bougie clôturée disponible.")
-
-    df["date"] = pd.to_datetime(
-        df["open_time"],
-        unit="ms",
-    )
-
-    return df.reset_index(drop=True)
-
-
-def create_live_chart(symbol):
-    df = get_live_chart_data(symbol)
-
-    fig, (ax, volume_ax) = plt.subplots(
-        2,
-        1,
-        figsize=(12, 7),
-        gridspec_kw={
-            "height_ratios": [4, 1],
-        },
-        sharex=True,
-    )
-
-    fig.patch.set_facecolor("#111827")
-
-    for axis in [ax, volume_ax]:
-        axis.set_facecolor("#111827")
-        axis.tick_params(colors="white")
-        axis.grid(
-            True,
-            alpha=0.15,
-            color="white",
-        )
-
-        for spine in axis.spines.values():
-            spine.set_color("#374151")
-
-    # Bougies japonaises.
-    for index, candle in df.iterrows():
-        open_price = float(candle["open"])
-        close_price = float(candle["close"])
-        high_price = float(candle["high"])
-        low_price = float(candle["low"])
-
-        bullish = close_price >= open_price
-
-        color = "#22c55e" if bullish else "#ef4444"
-
-        ax.plot(
-            [index, index],
-            [low_price, high_price],
-            color=color,
-            linewidth=1,
-        )
-
-        body_bottom = min(open_price, close_price)
-        body_height = abs(close_price - open_price)
-
-        if body_height == 0:
-            body_height = max(
-                abs(open_price) * 0.00005,
-                0.00000001,
-            )
-
-        rectangle = Rectangle(
-            (index - 0.3, body_bottom),
-            0.6,
-            body_height,
-            facecolor=color,
-            edgecolor=color,
-            linewidth=0.7,
-        )
-
-        ax.add_patch(rectangle)
-
-        volume_ax.bar(
-            index,
-            float(candle["volume"]),
-            color=color,
-            width=0.65,
-        )
-
-    latest = float(df["close"].iloc[-1])
-    first = float(df["close"].iloc[0])
-
-    change = (
-        (latest / first) - 1
-    ) * 100
-
-    change_color = (
-        "#22c55e" if change >= 0 else "#ef4444"
-    )
-
-    ax.axhline(
-        latest,
-        color="#facc15",
-        linestyle="--",
-        linewidth=0.8,
-        alpha=0.8,
-    )
-
-    ax.set_title(
-        f"{symbol}/USDT  |  {latest:.8g} USDT",
-        color="white",
-        fontsize=15,
-        pad=15,
-    )
-
-    ax.text(
-        0.99,
-        0.94,
-        f"{change:+.2f} % sur le graphique",
-        transform=ax.transAxes,
-        ha="right",
-        color=change_color,
-        fontsize=10,
-    )
-
-    ax.set_ylabel(
-        "Prix",
-        color="white",
-    )
-
-    volume_ax.set_ylabel(
-        "Volume",
-        color="white",
-    )
-
-    volume_ax.set_xlabel(
-        "Heure",
-        color="white",
-    )
-
-    tick_positions = np.linspace(
-        0,
-        len(df) - 1,
-        min(8, len(df)),
-        dtype=int,
-    )
-
-    tick_labels = [
-        df["date"].iloc[position].strftime("%H:%M")
-        for position in tick_positions
-    ]
-
-    volume_ax.set_xticks(tick_positions)
-    volume_ax.set_xticklabels(
-        tick_labels,
-        rotation=25,
-        color="white",
-    )
-
-    ax.set_xlim(-1, len(df))
-    ax.set_ylabel("Prix USDT", color="white")
-
-    fig.tight_layout()
-
-    buffer = BytesIO()
-
-    fig.savefig(
-        buffer,
-        format="png",
-        dpi=110,
-        facecolor=fig.get_facecolor(),
-        bbox_inches="tight",
-    )
-
-    plt.close(fig)
-
-    buffer.seek(0)
-    buffer.name = f"{symbol}_graphique.png"
-
-    return buffer
-
-
-def chart_keyboard():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "🔄 Changer de crypto",
-                callback_data="chart_change",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "⏹ Arrêter le direct",
-                callback_data="chart_stop",
-            )
-        ],
-    ])
-
-
-async def stop_chart_task(chat_id, application):
-    tasks = application.bot_data.setdefault(
-        "chart_tasks",
-        {},
-    )
-
-    task = tasks.pop(chat_id, None)
-
-    if task and not task.done():
-        task.cancel()
-
-
-async def live_chart_loop(
-    application,
-    chat_id,
-    message_id,
-    symbol,
-):
-    while True:
-        await asyncio.sleep(CHART_REFRESH_SECONDS)
-
-        try:
-            buffer = await asyncio.to_thread(
-                create_live_chart,
-                symbol,
-            )
-
-            media = InputMediaPhoto(
-                media=buffer,
-                caption=(
-                    f"📊 {symbol}/USDT — Graphique en direct\n"
-                    f"Actualisation toutes les "
-                    f"{CHART_REFRESH_SECONDS} secondes"
-                ),
-            )
-
-            await application.bot.edit_message_media(
-                chat_id=chat_id,
-                message_id=message_id,
-                media=media,
-                reply_markup=chart_keyboard(),
-            )
-
-        except asyncio.CancelledError:
-            raise
-
-        except BadRequest as error:
-            if "message is not modified" in str(error).lower():
-                continue
-
-            logger.warning(
-                "Modification du graphique impossible : %s",
-                error,
-            )
-
-            if "message to edit not found" in str(error).lower():
-                break
-
-        except Exception:
-            logger.exception(
-                "Erreur d'actualisation du graphique %s",
-                symbol,
-            )
-
-
-async def start_live_chart(
-    update,
-    context,
-    symbol,
-):
-    query = update.callback_query
-    chat_id = query.message.chat_id
-
-    await stop_chart_task(
-        chat_id,
-        context.application,
-    )
-
-    await query.answer(
-        "Chargement du graphique..."
-    )
-
-    try:
-        buffer = await asyncio.to_thread(
-            create_live_chart,
-            symbol,
-        )
-
-        message = await query.message.reply_photo(
-            photo=buffer,
-            caption=(
-                f"📊 {symbol}/USDT — Graphique en direct\n"
-                f"Actualisation toutes les "
-                f"{CHART_REFRESH_SECONDS} secondes"
-            ),
-            reply_markup=chart_keyboard(),
-        )
-
-        task = context.application.create_task(
-            live_chart_loop(
-                context.application,
-                chat_id,
-                message.message_id,
-                symbol,
-            )
-        )
-
-        context.application.bot_data.setdefault(
-            "chart_tasks",
-            {},
-        )[chat_id] = task
-
-    except Exception:
-        logger.exception(
-            "Impossible de créer le graphique."
-        )
-
-        await query.message.reply_text(
-            "Impossible de charger ce graphique pour le moment.",
-            reply_markup=main_keyboard(),
-        )
 
 
 # ============================================================
@@ -873,16 +494,14 @@ def build_features(df):
     data["momentum_20"] = close / close.shift(20) - 1
     data["momentum_50"] = close / close.shift(50) - 1
 
-    data = data.replace(
+    return data.replace(
         [np.inf, -np.inf],
         np.nan,
     )
 
-    return data
-
 
 # ============================================================
-# DATASET : DIRECTION SUR TOUTE LA DURÉE
+# DATASET
 # ============================================================
 
 def build_dataset(df, horizon):
@@ -940,7 +559,7 @@ def build_dataset(df, horizon):
 
 
 # ============================================================
-# MODÈLES
+# MODÈLES IA
 # ============================================================
 
 def create_models():
@@ -1045,8 +664,7 @@ def train_and_predict(symbol, duration):
 
     if y.nunique() < 2:
         raise ValueError(
-            "Les données ne contiennent pas assez de "
-            "variations pour apprendre les deux directions."
+            "Pas assez de variations pour apprendre les deux directions."
         )
 
     split = int(len(X) * 0.80)
@@ -1112,7 +730,6 @@ def train_and_predict(symbol, duration):
         len(y_test),
     )
 
-    # Apprentissage persistant.
     X_final = X.copy()
     y_final = y.copy()
 
@@ -1296,9 +913,7 @@ def verify_pending_observations():
                 bullish_count > bearish_count
             )
 
-            actual_price = float(
-                candles[-1][4]
-            )
+            actual_price = float(candles[-1][4])
 
             with db_connection() as db:
                 db.execute("""
@@ -1319,16 +934,6 @@ def verify_pending_observations():
                 ))
 
                 db.commit()
-
-            logger.info(
-                "Période vérifiée : %s %s | "
-                "Bougies positives : %s | "
-                "Bougies négatives : %s",
-                row["symbol"],
-                row["duration"],
-                bullish_count,
-                bearish_count,
-            )
 
         except Exception as error:
             logger.warning(
@@ -1384,13 +989,111 @@ def get_statistics():
             AND label_version = ?
         """, (LABEL_VERSION,)).fetchone()["n"]
 
-    accuracy = (
-        correct / total * 100
-        if total
-        else 0
-    )
+    accuracy = correct / total * 100 if total else 0
 
     return total, correct, pending, accuracy
+
+
+# ============================================================
+# MINI-APPLICATION GRAPHIQUE
+# ============================================================
+
+def chart_keyboard(symbol):
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "📊 Ouvrir le graphique interactif",
+                web_app=WebAppInfo(
+                    url=f"{WEBAPP_URL}/?symbol={symbol}"
+                ),
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "Changer de crypto",
+                callback_data="chart_change",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "Menu principal",
+                callback_data="menu",
+            )
+        ],
+    ])
+
+
+async def start_live_chart(update, context, symbol):
+    query = update.callback_query
+
+    await query.answer()
+
+    if not WEBAPP_URL:
+        await query.message.reply_text(
+            "La mini-application n'est pas configurée. "
+            "Ajoute WEBAPP_URL dans Railway."
+        )
+        return
+
+    await query.message.reply_text(
+        f"📊 Graphique interactif : {symbol}/USDT\n\n"
+        "Appuie ci-dessous pour consulter les cours en direct.",
+        reply_markup=chart_keyboard(symbol),
+    )
+
+
+async def web_index(request):
+    file_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "index.html",
+    )
+
+    if not os.path.isfile(file_path):
+        return web.Response(
+            text="index.html introuvable.",
+            status=404,
+        )
+
+    return web.FileResponse(file_path)
+
+
+async def web_health(request):
+    return web.json_response({
+        "status": "ok",
+    })
+
+
+async def start_web_server(application):
+    web_app = web.Application()
+
+    web_app.router.add_get("/", web_index)
+    web_app.router.add_get("/health", web_health)
+
+    runner = web.AppRunner(web_app)
+
+    await runner.setup()
+
+    site = web.TCPSite(
+        runner,
+        host="0.0.0.0",
+        port=WEB_PORT,
+    )
+
+    await site.start()
+
+    application.bot_data["web_runner"] = runner
+
+    logger.info(
+        "Serveur web démarré sur le port %s",
+        WEB_PORT,
+    )
+
+
+async def stop_web_server(application):
+    runner = application.bot_data.get("web_runner")
+
+    if runner:
+        await runner.cleanup()
 
 
 # ============================================================
@@ -1509,7 +1212,7 @@ def panel_keyboard():
 
 
 # ============================================================
-# COMMANDES TELEGRAM
+# COMMANDES
 # ============================================================
 
 async def start(update, context):
@@ -1530,10 +1233,8 @@ async def show_stats(update, context):
         f"Prédictions en attente : {pending}\n"
         f"Résultats concordants : {correct}\n"
         f"Taux de concordance : {accuracy:.1f} %\n\n"
-        "Les résultats sont calculés sur la direction "
-        "majoritaire des bougies de chaque période.\n\n"
-        "Les statistiques passées ne garantissent "
-        "pas les résultats futurs.",
+        "Résultats historiques uniquement. "
+        "Ils ne garantissent pas les résultats futurs.",
         reply_markup=panel_keyboard(),
     )
 
@@ -1552,16 +1253,7 @@ async def reset_memory(update, context):
     )
 
 
-# ============================================================
-# AFFICHAGE DE LA PRÉDICTION
-# ============================================================
-
-async def show_prediction(
-    update,
-    context,
-    symbol,
-    duration,
-):
+async def show_prediction(update, context, symbol, duration):
     query = update.callback_query
 
     await query.answer()
@@ -1578,10 +1270,8 @@ async def show_prediction(
 
         if probability >= 0.55 and agreement >= 0.75:
             arrow = "⬆️"
-
         elif probability <= 0.45 and agreement >= 0.75:
             arrow = "⬇️"
-
         else:
             arrow = "↔️"
 
@@ -1600,21 +1290,18 @@ async def show_prediction(
         )
 
         logger.info(
-            "%s %s | probabilité %.4f | "
-            "accord %.2f | validation %.2f",
+            "%s %s | probabilité %.4f | accord %.2f",
             symbol,
             duration,
             probability,
             agreement,
-            result["accuracy"],
         )
 
     except Exception:
         logger.exception("Erreur de prédiction")
 
         await query.message.reply_text(
-            "Impossible de réaliser l'analyse pour le moment.\n"
-            "Réessaie dans quelques instants.",
+            "Impossible de réaliser l'analyse pour le moment.",
             reply_markup=panel_keyboard(),
         )
 
@@ -1627,38 +1314,30 @@ async def callbacks(update, context):
     query = update.callback_query
     data = query.data
 
-    # Menu principal.
     if data == "menu":
         await query.answer()
-
         await query.edit_message_text(
             "Choisis une fonctionnalité :",
             reply_markup=main_keyboard(),
         )
         return
 
-    # Menu de sélection pour l'IA.
     if data == "analyse_menu":
         await query.answer()
-
         await query.edit_message_text(
             "Choisis une cryptomonnaie pour l'analyse IA :",
             reply_markup=crypto_keyboard("prediction"),
         )
         return
 
-    # Menu de sélection du graphique.
     if data == "chart_menu":
         await query.answer()
-
         await query.edit_message_text(
-            "📊 Choisis la crypto dont tu veux voir "
-            "le graphique en direct :",
+            "📊 Choisis la crypto à afficher :",
             reply_markup=crypto_keyboard("chart"),
         )
         return
 
-    # Sélection d'une crypto pour le graphique.
     if data.startswith("chart_coin:"):
         symbol = data.split(":", 1)[1]
 
@@ -1673,50 +1352,11 @@ async def callbacks(update, context):
         )
         return
 
-    # Changer de crypto depuis le graphique.
     if data == "chart_change":
-        chat_id = query.message.chat_id
-
-        await stop_chart_task(
-            chat_id,
-            context.application,
-        )
-
         await query.answer()
-
-        await query.edit_message_caption(
-            caption="📊 Choisis une autre cryptomonnaie :",
+        await query.message.reply_text(
+            "Choisis une autre cryptomonnaie :",
             reply_markup=crypto_keyboard("chart"),
-        )
-        return
-
-    # Arrêter l'actualisation.
-    if data == "chart_stop":
-        chat_id = query.message.chat_id
-
-        await stop_chart_task(
-            chat_id,
-            context.application,
-        )
-
-        await query.answer("Actualisation arrêtée.")
-
-        await query.edit_message_caption(
-            caption="⏹ Graphique arrêté.",
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton(
-                        "📊 Choisir une autre crypto",
-                        callback_data="chart_change",
-                    )
-                ],
-                [
-                    InlineKeyboardButton(
-                        "Menu principal",
-                        callback_data="menu",
-                    )
-                ],
-            ]),
         )
         return
 
@@ -1730,7 +1370,6 @@ async def callbacks(update, context):
         await reset_memory(update, context)
         return
 
-    # Sélection crypto pour prédiction.
     if data.startswith("coin:"):
         await query.answer()
 
@@ -1745,7 +1384,6 @@ async def callbacks(update, context):
         )
         return
 
-    # Sélection de durée.
     if data.startswith("dur:"):
         parts = data.split(":", 2)
 
@@ -1783,17 +1421,16 @@ async def stats_command(update, context):
         f"Vérifiées : {total}\n"
         f"En attente : {pending}\n"
         f"Concordantes : {correct}\n"
-        f"Taux de concordance : {accuracy:.1f} %\n\n"
-        "Résultats historiques uniquement."
+        f"Taux de concordance : {accuracy:.1f} %"
     )
 
 
 async def help_command(update, context):
     await update.message.reply_text(
         "/start : ouvrir le menu\n"
-        "/stats : voir les statistiques\n"
-        "/help : afficher l'aide\n\n"
-        "Bot d'analyse expérimentale des marchés.\n"
+        "/stats : statistiques\n"
+        "/help : aide\n\n"
+        "Bot d'analyse expérimentale des marchés. "
         "Aucune transaction n'est exécutée."
     )
 
@@ -1803,13 +1440,13 @@ async def help_command(update, context):
 # ============================================================
 
 async def post_init(application):
-    application.bot_data["chart_tasks"] = {}
-
     application.bot_data["verification_task"] = (
         application.create_task(
             verification_loop(application)
         )
     )
+
+    await start_web_server(application)
 
 
 async def post_shutdown(application):
@@ -1825,19 +1462,7 @@ async def post_shutdown(application):
         except asyncio.CancelledError:
             pass
 
-    chart_tasks = application.bot_data.get(
-        "chart_tasks",
-        {},
-    )
-
-    for task in list(chart_tasks.values()):
-        task.cancel()
-
-    for task in list(chart_tasks.values()):
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+    await stop_web_server(application)
 
 
 def main():
