@@ -1,10 +1,10 @@
 
+
 python-telegram-bot==21.10
 requests
-pandas
 numpy
+pandas
 scikit-learn
-pillow
 
 
 
